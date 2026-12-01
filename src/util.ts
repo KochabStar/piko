@@ -257,6 +257,7 @@ async function followRedirects(
     headers?: Headers;
     signal?: AbortSignal;
     qqSession?: QQDownloadSession;
+    sameOrigin?: boolean;
   } = {},
 ): Promise<Followed> {
   const initial = networkUrl(value);
@@ -310,6 +311,15 @@ async function followRedirects(
       await response.body?.cancel();
       if (!location) fail("Redirect missing Location");
       const next = networkUrl(new URL(location, url).href);
+      // A pinned request never lets a redirect hand it to another host, such
+      // as a CDN geo-routing a metadata feed to a regional edition.
+      if (options.sameOrigin && next.origin !== initial.origin)
+        fail(
+          "Redirect escaped pinned origin " +
+            initial.origin +
+            " -> " +
+            next.href,
+        );
       if (qq) validateQQDownload(qq.identity, next);
       if (url.protocol === "https:" && next.protocol !== "https:")
         fail("Refusing HTTPS downgrade");
@@ -337,6 +347,7 @@ export async function downloadResponse(
     headers?: Headers;
     signal?: AbortSignal;
     qqSession?: QQDownloadSession;
+    sameOrigin?: boolean;
   } = {},
 ): Promise<Response> {
   return (await followRedirects(value, options)).response;
@@ -353,11 +364,15 @@ export async function download(
   value: string,
   limit = 512 * 1024 * 1024,
   progress?: (received: number, total?: number, complete?: boolean) => void,
+  options: { sameOrigin?: boolean } = {},
 ): Promise<Uint8Array> {
   const watch = transferWatch();
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
-    const response = await downloadResponse(value, { signal: watch.signal });
+    const response = await downloadResponse(value, {
+      signal: watch.signal,
+      sameOrigin: options.sameOrigin,
+    });
     if (Number(response.headers.get("content-length") ?? 0) > limit) {
       await response.body?.cancel();
       fail("Download exceeds size limit");

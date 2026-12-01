@@ -515,3 +515,58 @@ test("GitHub file snapshots are not misclassified as prereleases by their commit
   );
   expect(candidate.version).toBe("0.2026.11.17-aaaaaaaa");
 });
+
+test("pinOrigin pins metadata fetches to the declared origin and stays an opt-in boolean", async () => {
+  const feedUrl = "https://public-cdn.cloud.unity3d.com/hub/prod/latest.yml";
+  const rule: UpstreamRule = {
+    provider: "regex",
+    trust: "https",
+    url: feedUrl,
+    versionRegex:
+      "path:[ ]*(?<version>[0-9]+[.][0-9]+[.][0-9]+)/(?<file>UnityHubSetup-[0-9.]+-x64-msix-converter[.]exe)",
+    urlTemplate:
+      "https://public-cdn.cloud.unity3d.com/hub/prod/{version}/{file}",
+    pinOrigin: true,
+  };
+  const feed =
+    "version: 4.0.2\npath: 4.0.2/UnityHubSetup-4.0.2-x64-msix-converter.exe\n";
+  const seen: [string, boolean | undefined][] = [];
+  const net: UpstreamNetwork = {
+    ...feedNetwork({}),
+    async text(url, options) {
+      seen.push([url, options?.sameOrigin]);
+      return feed;
+    },
+  };
+  // The fetch that starts on the declared origin is pinned, so the network
+  // layer refuses a geo-routing redirect before any feed text is parsed.
+  const candidate = await discover(rule, baseline, net);
+  expect(candidate.version).toBe("4.0.2");
+  expect(candidate.url).toBe(
+    "https://public-cdn.cloud.unity3d.com/hub/prod/4.0.2/UnityHubSetup-4.0.2-x64-msix-converter.exe",
+  );
+  expect(seen).toEqual([[feedUrl, true]]);
+  // Mirror-based feeds opt out: without the key the same fetch is unpinned.
+  seen.length = 0;
+  const unpinned = { ...rule };
+  delete unpinned.pinOrigin;
+  await discover(unpinned, baseline, net);
+  expect(seen).toEqual([[feedUrl, false]]);
+  // Schema rules: boolean only, and it needs the url whose origin it pins.
+  expect(validateUpstreamRule(rule).pinOrigin).toBe(true);
+  expect(() =>
+    validateUpstreamRule({
+      ...rule,
+      pinOrigin: "yes",
+    } as unknown as UpstreamRule),
+  ).toThrow("Invalid upstream pinOrigin");
+  expect(() =>
+    validateUpstreamRule({
+      provider: "github-tags",
+      trust: "https",
+      repo: "owner/project",
+      versionRegex: "^v(?<version>[0-9.]+)$",
+      pinOrigin: true,
+    }),
+  ).toThrow("requires a url");
+});

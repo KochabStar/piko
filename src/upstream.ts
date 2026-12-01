@@ -37,6 +37,7 @@ export type UpstreamRule = {
   stripPrefixFromAsset?: boolean;
   versionFromPE?: boolean;
   verifyPEVersion?: boolean;
+  pinOrigin?: boolean;
   signature?: true | string;
   layout?: "lua" | "apptree" | "wecom" | "tabbit" | "qqnt" | "baidu" | "epic";
   required?: string[];
@@ -57,8 +58,8 @@ export type UpstreamCandidate = {
   versionFromPE?: boolean;
 };
 export type UpstreamNetwork = {
-  json(url: string): Promise<unknown>;
-  text(url: string): Promise<string>;
+  json(url: string, options?: { sameOrigin?: boolean }): Promise<unknown>;
+  text(url: string, options?: { sameOrigin?: boolean }): Promise<string>;
   redirect(url: string): Promise<string>;
 };
 export type UpstreamRequest = string | { version?: string; channel?: string };
@@ -228,6 +229,7 @@ export function validateUpstreamRule(value: unknown): UpstreamRule {
     "signature",
     "versionFromPE",
     "verifyPEVersion",
+    "pinOrigin",
     "maxBytes",
     "maxExpandedBytes",
     ...providerFields[value.provider as UpstreamRule["provider"]],
@@ -303,6 +305,10 @@ export function validateUpstreamRule(value: unknown): UpstreamRule {
       "Unsafe upstream repository file path",
     );
   if (value.url !== undefined) endpoint(value.url);
+  requireThat(
+    !value.pinOrigin || value.url !== undefined,
+    "Upstream origin pinning requires a url",
+  );
   if (value.urlTemplate !== undefined) {
     const authority = value.urlTemplate.match(/^https?:\/\/([^/]+)/)?.[1];
     requireThat(
@@ -386,6 +392,7 @@ export function validateUpstreamRule(value: unknown): UpstreamRule {
     "stripPrefixFromAsset",
     "versionFromPE",
     "verifyPEVersion",
+    "pinOrigin",
   ])
     if (value[key] !== undefined)
       requireThat(typeof value[key] === "boolean", "Invalid upstream " + key);
@@ -657,10 +664,15 @@ export async function discover(
     rule.provider !== "manual",
     "Manual upstream policy: " + rule.reason,
   );
+  // pinOrigin keeps every metadata fetch that starts on the declared URL's
+  // origin there, so a CDN cannot geo-route the feed to a regional edition
+  // with a different manifest layout.
+  const pinned =
+    rule.pinOrigin && rule.url ? endpoint(rule.url).origin : undefined;
   const net = {
     async json(url: string): Promise<any> {
-      endpoint(url);
-      const value = await network.json(url),
+      const u = endpoint(url),
+        value = await network.json(url, { sameOrigin: pinned === u.origin }),
         pending: { value: unknown; depth: number }[] = [{ value, depth: 0 }];
       let nodes = 0,
         chars = 0;
@@ -697,8 +709,8 @@ export async function discover(
       return value;
     },
     async text(url: string): Promise<string> {
-      endpoint(url);
-      const text = await network.text(url);
+      const u = endpoint(url),
+        text = await network.text(url, { sameOrigin: pinned === u.origin });
       requireThat(
         typeof text === "string" && text.length <= 4 * MiB,
         "Upstream text exceeds discovery quota",

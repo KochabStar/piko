@@ -153,3 +153,47 @@ test("release endpoints resolve through the download redirect policy without rea
     server.stop(true);
   }
 });
+
+test("pinned requests refuse a redirect to another host instead of following it", async () => {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const requestUrl = new URL(request.url);
+      const path = requestUrl.pathname;
+      if (path === "/geo")
+        return new Response(null, {
+          status: 307,
+          headers: {
+            Location: `http://localhost:${requestUrl.port}/regional.yml`,
+          },
+        });
+      if (path === "/moved")
+        return new Response(null, {
+          status: 302,
+          headers: { Location: "/latest.yml" },
+        });
+      return new Response("version: 4.0.2\n");
+    },
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  try {
+    await expect(
+      downloadResponse(`${base}/geo`, { sameOrigin: true }),
+    ).rejects.toThrow(
+      `Redirect escaped pinned origin ${base} -> http://localhost:${server.port}/regional.yml`,
+    );
+    // A same-host redirect still passes under the pin, and the body is read.
+    expect(
+      await (
+        await downloadResponse(`${base}/moved`, { sameOrigin: true })
+      ).text(),
+    ).toBe("version: 4.0.2\n");
+    // Without the pin the cross-host redirect is followed as before.
+    expect(await (await downloadResponse(`${base}/geo`)).text()).toBe(
+      "version: 4.0.2\n",
+    );
+  } finally {
+    server.stop(true);
+  }
+});

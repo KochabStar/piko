@@ -50,16 +50,23 @@ function network(
     if (!session.requests.has(key)) session.requests.set(key, run());
     return session.requests.get(key)! as Promise<T>;
   };
-  const text = (url: string) =>
+  const key = (kind: string, url: string, options: { sameOrigin?: boolean }) =>
+    kind + (options.sameOrigin ? ":pinned:" : ":") + url;
+  const text = (url: string, options: { sameOrigin?: boolean } = {}) =>
     once(
-      "text:" + url,
+      key("text", url, options),
       async () =>
         (await githubMetadata(root, state, url)) ??
-        Buffer.from(await download(url, 8 * 1024 * 1024)).toString("utf8"),
+        Buffer.from(
+          await download(url, 8 * 1024 * 1024, undefined, options),
+        ).toString("utf8"),
     );
   return {
     text,
-    json: (url) => once("json:" + url, async () => JSON.parse(await text(url))),
+    json: (url: string, options: { sameOrigin?: boolean } = {}) =>
+      once(key("json", url, options), async () =>
+        JSON.parse(await text(url, options)),
+      ),
     redirect: (url) =>
       once("redirect:" + url, async () => (await resolveUrl(url)).href),
   };
