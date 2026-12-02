@@ -49,7 +49,12 @@ async function cli(root: string, args: string[], expected = 0) {
 }
 
 async function fixture(trust: "publisher" | "https" = "publisher") {
-  const settings = { version: "1.0.0", digest: "", fail: false };
+  const settings = {
+    version: "1.0.0",
+    digest: "",
+    fail: false,
+    urlRoot: "file",
+  };
   const requests = new Map<string, number>();
   const payload = (version: string) =>
     Buffer.concat([
@@ -93,7 +98,7 @@ async function fixture(trust: "publisher" | "https" = "publisher") {
           version: "1.0.0",
           platforms: {
             "windows-x64": {
-              url: base + "file-1.0.0.exe",
+              url: base + settings.urlRoot + "-1.0.0.exe",
               sha256: sha256(payload("1.0.0")),
               format: "file",
               file: "tool.exe",
@@ -107,14 +112,14 @@ async function fixture(trust: "publisher" | "https" = "publisher") {
           url: base + "feed.json",
           versionPath: "version",
           ...(trust === "publisher" ? { sha256Path: "sha256" } : {}),
-          urlTemplate: base + "file-{version}.exe",
+          urlTemplate: base + settings.urlRoot + "-{version}.exe",
           maxBytes: 1024 * 1024,
         };
         return Response.json(document);
       }
-      const version = /^\/file-(.+)\.exe$/.exec(path)?.[1];
-      return version
-        ? new Response(payload(version))
+      const asset = /^\/(?:file|new)-(.+)\.exe$/.exec(path);
+      return asset
+        ? new Response(payload(asset[1]!))
         : new Response("missing", { status: 404 });
     },
   });
@@ -254,6 +259,49 @@ test("transport-trusted preview is metadata-only; exact offline and bound replay
     ).manifestHash,
   ).toBe(updated.manifestHash);
   expect([...f.requests]).toEqual(before);
+});
+
+test("a relocated same-version manifest re-signs the snapshot and receipt without downloading", async () => {
+  const f = await fixture();
+  await f.packages.install("main/alpha@1.0.0");
+  await f.packages.use("main/alpha@latest");
+  const before = await f.packages.store.read();
+  const original = Object.values(before.installs).find(
+    (install) => install.name === "alpha",
+  )!;
+  f.settings.urlRoot = "new";
+  f.requests.clear();
+  const updated = await f.packages.update("main/alpha");
+  expect(updated.id).toBe(original.id);
+  expect(updated.manifestHash).not.toBe(original.manifestHash);
+  expect(f.requests.has("/new-1.0.0.exe")).toBe(false);
+  expect(f.requests.has("/file-1.0.0.exe")).toBe(false);
+  const receipt = JSON.parse(
+    await readFile(
+      join(f.packages.root, original.dir, ".piko-install.json"),
+      "utf8",
+    ),
+  );
+  expect(receipt.manifestHash).toBe(updated.manifestHash);
+  const exact = JSON.parse(
+    await readFile(
+      join(
+        f.packages.root,
+        "cache",
+        "resolved",
+        sha256(
+          JSON.stringify([before.sources.main!.identity, "alpha", "1.0.0"]),
+        ) + ".json",
+      ),
+      "utf8",
+    ),
+  );
+  expect(exact.manifestHash).toBe(updated.manifestHash);
+  expect(
+    String(exact.manifest.platforms["windows-x64"].url).endsWith(
+      "/new-1.0.0.exe",
+    ),
+  ).toBe(true);
 });
 
 test("per-consumer preflight is not inherited from a shared resolution session", async () => {

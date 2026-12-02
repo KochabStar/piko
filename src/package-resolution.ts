@@ -32,7 +32,38 @@ import {
   resolveUrl,
   sha256,
 } from "./util.ts";
-import type { CatalogPackage, Manifest, Source, State } from "./types.ts";
+import type {
+  CatalogPackage,
+  Download,
+  Manifest,
+  Source,
+  State,
+} from "./types.ts";
+
+/**
+ * A same-version snapshot may only be re-signed when the payload and the
+ * install surface are literally unchanged; an official repository transfer
+ * moves download URLs while every digest and declaration stays the same.
+ */
+export function samePayload(previous: Manifest, next: Manifest): boolean {
+  if (
+    previous.schemaVersion !== next.schemaVersion ||
+    previous.name !== next.name ||
+    previous.version !== next.version
+  )
+    return false;
+  const fingerprint = (manifest: Manifest) =>
+    JSON.stringify(
+      Object.entries(manifest.platforms)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([, platform]) => {
+          const strip = ({ url: _url, ...rest }: Download) => rest;
+          const { downloads } = platform;
+          return downloads ? downloads.map(strip) : strip(platform);
+        }),
+    );
+  return fingerprint(previous) === fingerprint(next);
+}
 
 export type ResolutionSession = {
   requests: Map<string, Promise<unknown>>;
@@ -417,11 +448,15 @@ export async function resolvePackageManifest(
             name,
             baseline.version,
           );
-          if (saved && JSON.stringify(saved) !== JSON.stringify(baseline))
-            fail(
-              "Installed version has different manifest content; refusing overwrite",
-            );
-          if (!saved)
+          let reissue = !saved;
+          if (saved && JSON.stringify(saved) !== JSON.stringify(baseline)) {
+            if (!samePayload(saved, baseline))
+              fail(
+                "Installed version has different manifest content; refusing overwrite",
+              );
+            reissue = true;
+          }
+          if (reissue)
             await atomicJson(exactPath(root, source, name, baseline.version), {
               source: source.identity,
               name,

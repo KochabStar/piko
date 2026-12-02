@@ -62,6 +62,48 @@ import type {
 } from "../types.ts";
 import type { PackagesContext, InstallOptions } from "./context.ts";
 
+function samePayloadInstall(prior: Install, manifest: Manifest): boolean {
+  if (prior.kind !== "portable" || prior.version !== manifest.version)
+    return false;
+  const platform = manifest.platforms["windows-x64"]!;
+  const downloads = distributionDownloads(platform);
+  const digests = downloads.map((download) => download.sha256?.toLowerCase());
+  if (digests.some((digest) => !digest)) return false;
+  const checksum =
+    digests.length === 1 ? digests[0]! : sha256(JSON.stringify(digests));
+  if (checksum !== prior.checksum.toLowerCase()) return false;
+  const bins: Record<string, Bin> = {};
+  for (const [name, value] of Object.entries(platform.bin)) {
+    const normalized = commandName(name);
+    if (Object.hasOwn(bins, normalized)) return false;
+    bins[normalized] =
+      typeof value === "string" ? { path: value, kind: "native" } : value;
+  }
+  const { paths: persist, files: persistFiles } = persistence(platform.persist);
+  const equal = (left: unknown, right: unknown) =>
+    JSON.stringify(left) === JSON.stringify(right);
+  const depends =
+    platform.shell || platform.depends?.length
+      ? (platform.depends ?? [])
+      : undefined;
+  return (
+    equal(bins, prior.bins) &&
+    equal(persist, prior.persist) &&
+    equal(
+      Object.keys(persistFiles).length ? persistFiles : undefined,
+      prior.persistFiles,
+    ) &&
+    equal(platform.env, prior.env) &&
+    equal(platform.shell, prior.shell) &&
+    equal(depends, prior.depends) &&
+    equal(platform.desktop, prior.desktop) &&
+    equal(platform.admin, prior.admin) &&
+    equal(platform.services, prior.services) &&
+    equal(platform.bootstrap, prior.bootstrap) &&
+    equal(platform.selfUpdate, prior.selfUpdate)
+  );
+}
+
 export async function installPackage(
   ops: PackagesContext,
   spec: string,
@@ -419,10 +461,17 @@ export async function installPackage(
     const prior = state.installs[id];
     if (prior) {
       await checkPackagePersistentFiles(ops.root, state, key);
-      if (prior.manifestHash !== manifestHash)
-        fail(
-          "Installed version has different manifest content; refusing to overwrite",
+      if (prior.manifestHash !== manifestHash) {
+        if (!samePayloadInstall(prior, manifest))
+          fail(
+            "Installed version has different manifest content; refusing to overwrite",
+          );
+        prior.manifestHash = manifestHash;
+        await atomicJson(
+          join(ops.root, prior.dir, ".piko-install.json"),
+          prior,
         );
+      }
       if (!prior.verified && !skipChecksum)
         fail(
           "Existing installation was not verified; explicit reinstall is required",

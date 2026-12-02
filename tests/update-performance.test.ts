@@ -3,8 +3,9 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Packages } from "../src/packages.ts";
+import { samePayload } from "../src/package-resolution.ts";
 import { sha256 } from "../src/util.ts";
-import type { State } from "../src/types.ts";
+import type { Manifest, State } from "../src/types.ts";
 
 const work = await mkdtemp(join(tmpdir(), "piko-update-performance-"));
 const names = ["alpha", "beta", "gamma"];
@@ -18,6 +19,7 @@ async function fixture() {
   let latest = "1.0.0";
   let unavailable = false;
   let changedManifest = false;
+  let relocated = false;
   const requests = new Map<string, number>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -44,6 +46,7 @@ async function fixture() {
               ),
             });
       if (path === "/file.exe") return new Response(bytes);
+      if (path === "/relocated.exe") return new Response(bytes);
       const match = /^\/(alpha|beta|gamma)-(1\.[01]\.0)\.json$/.exec(path);
       if (!match) return new Response("missing", { status: 404 });
       const [, name, version] = match;
@@ -53,7 +56,7 @@ async function fixture() {
         version,
         platforms: {
           "windows-x64": {
-            url: `http://127.0.0.1:${server.port}/file.exe`,
+            url: `http://127.0.0.1:${server.port}/${relocated ? "relocated.exe" : "file.exe"}`,
             sha256: changedManifest ? "0".repeat(64) : hash,
             format: "file",
             file: `${name}.exe`,
@@ -85,6 +88,9 @@ async function fixture() {
       },
       changeManifest() {
         changedManifest = true;
+      },
+      relocate() {
+        relocated = true;
       },
     };
   } catch (error) {
@@ -166,6 +172,90 @@ test("source failures are shared within a batch, never fall back to stale metada
     ).toBe(true);
     expect(f.requests.get("/index.json")).toBe(2);
     expect(await readFile(f.packages.store.statePath, "utf8")).toBe(before);
+  } finally {
+    f.server.stop(true);
+  }
+});
+
+test("same-payload relocation requires identical digests and install declarations", () => {
+  const manifest: Manifest = {
+    schemaVersion: 1,
+    name: "tool",
+    version: "1.0.0",
+    platforms: {
+      "windows-x64": {
+        url: "https://old.example/tool-1.0.0.zip",
+        sha256: hash,
+        format: "zip",
+        bin: { tool: "tool.exe" },
+      },
+    },
+  };
+  const withPlatform = (platform: Manifest["platforms"][string]): Manifest => ({
+    ...manifest,
+    platforms: { "windows-x64": platform },
+  });
+  expect(
+    samePayload(
+      manifest,
+      withPlatform({
+        url: "https://new.example/tool-1.0.0.zip",
+        sha256: hash,
+        format: "zip",
+        bin: { tool: "tool.exe" },
+      }),
+    ),
+  ).toBe(true);
+  expect(
+    samePayload(
+      manifest,
+      withPlatform({
+        url: "https://new.example/tool-1.0.0.zip",
+        sha256: "0".repeat(64),
+        format: "zip",
+        bin: { tool: "tool.exe" },
+      }),
+    ),
+  ).toBe(false);
+  expect(
+    samePayload(
+      manifest,
+      withPlatform({
+        url: "https://new.example/tool-1.0.0.zip",
+        sha256: hash,
+        format: "zip",
+        bin: { tool: "other.exe" },
+      }),
+    ),
+  ).toBe(false);
+  expect(
+    samePayload(manifest, {
+      ...manifest,
+      version: "1.0.1",
+    }),
+  ).toBe(false);
+});
+
+test("a digest-identical relocation re-signs the receipt without reinstalling", async () => {
+  const f = await fixture();
+  try {
+    const before = await f.packages.store.read();
+    const id = Object.values(before.installs).find(
+      (install) => install.name === "alpha",
+    )!.id;
+    const previous = before.installs[id]!;
+    f.relocate();
+    const rows = await f.packages.updateAll();
+    expect(rows.map((row) => row.status)).toEqual(names.map(() => "unchanged"));
+    expect(f.requests.has("/file.exe")).toBe(false);
+    const after = await f.packages.store.read();
+    const current = after.installs[id]!;
+    expect(current.manifestHash).not.toBe(previous.manifestHash);
+    expect(current.checksum).toBe(previous.checksum);
+    expect(current.bins).toEqual(previous.bins);
+    expect(Object.values(after.defaults).map((s) => s.id)).toEqual(
+      Object.values(before.defaults).map((s) => s.id),
+    );
   } finally {
     f.server.stop(true);
   }
