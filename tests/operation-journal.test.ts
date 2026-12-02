@@ -596,7 +596,10 @@ test("discard frees a provably inert running journal and unblocks the store", as
   const body = Buffer.from(JSON.stringify(current));
   const encodedSnapshot = {
     data: gzipSync(body).toString("base64"),
-    hash: (await import("node:crypto")).createHash("sha256").update(body).digest("hex"),
+    hash: (await import("node:crypto"))
+      .createHash("sha256")
+      .update(body)
+      .digest("hex"),
     revision: current.revision,
   };
   const journal = {

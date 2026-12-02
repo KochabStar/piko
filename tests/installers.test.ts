@@ -568,9 +568,9 @@ test("the 7z# signature scan materialises offset-hidden payloads for explicit se
       ],
     },
   );
-  expect(
-    await readFile(join(scanned, "top/tool.exe"), "utf8"),
-  ).toBe("inner tool");
+  expect(await readFile(join(scanned, "top/tool.exe"), "utf8")).toBe(
+    "inner tool",
+  );
   await expect(
     extractArchive(
       join(work, "scan-outer.zip"),

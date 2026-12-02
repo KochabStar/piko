@@ -57,9 +57,7 @@ function targetPath(
       // An overlaying download may replace a file it already owns at the
       // same path; any other overlap (directories, case, renames) stays fatal.
       if (!(state.overlay && prior.path === parent && !isDir))
-        fail(
-          `Duplicate, overlapping or case-colliding artifact path: ${path}`,
-        );
+        fail(`Duplicate, overlapping or case-colliding artifact path: ${path}`);
     }
     state.paths.set(normalized, { path: parent, directory: isDir });
   }

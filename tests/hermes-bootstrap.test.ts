@@ -49,7 +49,11 @@ test("source-installer bootstrap runs with interpolated pins and persists output
             format: "file",
             file: "install.ps1",
             bin: {
-              hermes: { path: "home/bin/hermes.exe", kind: "native", data: true },
+              hermes: {
+                path: "home/bin/hermes.exe",
+                kind: "native",
+                data: true,
+              },
               "hermes-acp": {
                 path: "home/bin/hermes-acp.exe",
                 kind: "native",
@@ -61,7 +65,13 @@ test("source-installer bootstrap runs with interpolated pins and persists output
             bootstrap: {
               path: "install.ps1",
               kind: "powershell",
-              args: ["-NonInteractive", "-HermesHome", "{persist}", "-Commit", "v{version}"],
+              args: [
+                "-NonInteractive",
+                "-HermesHome",
+                "{persist}",
+                "-Commit",
+                "v{version}",
+              ],
               env: { HERMES_HOME: "{persist}" },
               outputs: ["home/bin/hermes.exe", "home/bin/hermes-acp.exe"],
               timeoutMinutes: 120,
@@ -76,7 +86,11 @@ test("source-installer bootstrap runs with interpolated pins and persists output
       },
     },
     versions: {
-      [version]: { recipe: "r0123456789abcdef", sha256: sha256(bytes), maxBytes: 1048576 },
+      [version]: {
+        recipe: "r0123456789abcdef",
+        sha256: sha256(bytes),
+        maxBytes: 1048576,
+      },
     },
   });
   const server = Bun.serve({
@@ -124,11 +138,10 @@ test("source-installer bootstrap runs with interpolated pins and persists output
       "v" + version,
     ]);
     expect(preview.outputs).toEqual(install.bootstrap!.outputs);
-    const result = await runExecution(
-      p.store,
-      "main/hermes@" + version,
-      { confirmed: true, binding: preview.binding },
-    );
+    const result = await runExecution(p.store, "main/hermes@" + version, {
+      confirmed: true,
+      binding: preview.binding,
+    });
     expect(result.status).toBe("completed");
     const persistRoot = join(p.root, "persist");
     await readFile(join(persistRoot, "hermes/home/bin/hermes.exe"));

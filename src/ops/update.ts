@@ -93,7 +93,11 @@ async function delegateSelfUpdate(
   });
   const code = await child.exited;
   if (code !== 0)
-    fail("Self-update command failed (exit " + code + "); the install is unchanged");
+    fail(
+      "Self-update command failed (exit " +
+        code +
+        "); the install is unchanged",
+    );
   if (declaration.versionCommand) {
     const probe = Bun.spawn(expand(declaration.versionCommand), {
       cwd: join(ops.store.root, install.dir),
