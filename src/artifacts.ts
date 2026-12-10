@@ -87,16 +87,18 @@ export async function writeArtifactFile(
   await writeFile(target, bytes, { flag: "wx" });
 }
 
-export async function extractZip(
+// yauzl decodes only Stored and Deflate entries. 7z a -tzip -m0=LZMA writes
+// method 14; such entries are read by the verified 7-Zip helper instead.
+const yauzlMethods = new Set([0, 8]);
+type HelperFile = { raw: string; path: string; size: number };
+
+// Open the central directory with the strict options every ZIP read shares
+// and visit each entry in archive order. A rejected visit fails the walk.
+function readZip(
   zipPath: string,
-  destination: string,
-  stripPrefix?: string,
-  state = extractionState(),
-  into?: string,
+  visit: (entry: yauzl.Entry, archive: yauzl.ZipFile) => Promise<void>,
 ): Promise<void> {
-  await noLinks(destination);
-  await mkdir(destination, { recursive: true });
-  const archive = await new Promise<yauzl.ZipFile>((resolve, reject) =>
+  return new Promise((resolve, reject) => {
     yauzl.open(
       zipPath,
       {
@@ -105,92 +107,162 @@ export async function extractZip(
         validateEntrySizes: true,
         strictFileNames: true,
       },
-      (e, z) => (e ? reject(e) : resolve(z!)),
-    ),
-  );
-  const seen = new Set<string>();
-  await new Promise<void>((done, reject) => {
-    let settled = false;
-    const error = (e: unknown) => {
-      if (settled) return;
-      settled = true;
-      archive.close();
-      reject(e);
-    };
-    archive.on("error", error);
-    archive.on("end", () => {
-      if (!settled) {
-        settled = true;
-        done();
-      }
-    });
-    archive.on("entry", (entry: yauzl.Entry) => {
-      void (async () => {
-        const raw = entry.fileName,
-          isDir = raw.endsWith("/");
-        entryBudget(state, isDir ? 0 : entry.uncompressedSize);
-        const mode = (entry.externalFileAttributes >>> 16) & 0xf000;
-        if (mode && mode !== 0x8000 && mode !== 0x4000)
-          fail("Archive links and special files are not supported");
-        if (mode && (mode === 0x4000) !== isDir)
-          fail("Archive entry type mismatch");
-        if (entry.generalPurposeBitFlag & 1)
-          fail("Encrypted ZIP entries are not supported");
-        // TAR tools conventionally include a harmless ./ directory prefix.
-        let path = isDir ? raw.slice(0, -1) : raw;
-        while (path.startsWith("./")) path = path.slice(2);
-        if (path === "." && isDir) {
-          archive.readEntry();
-          return;
-        }
-        relativeFile(path);
-        if (stripPrefix) {
-          if (path === stripPrefix && isDir) {
-            archive.readEntry();
-            return;
-          }
-          if (!path.startsWith(stripPrefix + "/"))
-            fail("Archive entry is outside stripPrefix");
-          path = path.slice(stripPrefix.length + 1);
-        }
-        relativeFile(path);
-        if (into) path = into + "/" + path;
-        const normalized = path.toLowerCase();
-        if (seen.has(normalized))
-          fail("Duplicate or case-colliding ZIP entry: " + path);
-        seen.add(normalized);
-        const target = targetPath(destination, path, isDir, state);
-        await noLinks(target);
-        if (isDir) {
-          await mkdir(target, { recursive: true });
-        } else {
-          await mkdir(dirname(target), { recursive: true });
-          const stream = await new Promise<NodeJS.ReadableStream>(
-            (resolve, reject) =>
-              archive.openReadStream(entry, (e, s) =>
-                e ? reject(e) : resolve(s!),
-              ),
-          );
-          let bytes = 0;
-          await pipeline(
-            stream,
-            async function* (source) {
-              for await (const chunk of source) {
-                bytes += chunk.length;
-                if (bytes > entry.uncompressedSize || bytes > state.fileLimit)
-                  fail("ZIP entry exceeds declared size or extraction limit");
-                yield chunk;
-              }
-            },
-            createWriteStream(target, { flags: state.overlay ? "w" : "wx" }),
-          );
-          if (bytes !== entry.uncompressedSize) fail("ZIP entry size mismatch");
-        }
-        if (!settled) archive.readEntry();
-      })().catch(error);
-    });
-    archive.readEntry();
+      (error, archive) => {
+        if (error || !archive)
+          return reject(error ?? new Error("ZIP unavailable"));
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const abort = (cause: unknown) => {
+          if (settled) return;
+          settled = true;
+          archive.close();
+          reject(cause);
+        };
+        archive.on("error", abort);
+        archive.on("end", done);
+        archive.on("entry", (entry: yauzl.Entry) => {
+          void visit(entry, archive).then(() => {
+            if (!settled) archive.readEntry();
+          }, abort);
+        });
+        archive.readEntry();
+      },
+    );
   });
+}
+
+/** True when an archive uses a method yauzl cannot decode. */
+export async function zipNeedsSevenZip(zipPath: string): Promise<boolean> {
+  let needed = false;
+  await readZip(zipPath, async (entry) => {
+    if (!yauzlMethods.has(entry.compressionMethod)) needed = true;
+  });
+  return needed;
+}
+
+// Keep archive order and divide stdout using the already-validated lengths.
+// Bounded batches avoid decompressing the same solid block once per file;
+// 7-Zip never receives an output directory or chooses filesystem targets.
+async function helperBatches(
+  executable: string,
+  archive: string,
+  type: string,
+  files: HelperFile[],
+  overlay = false,
+): Promise<void> {
+  for (let offset = 0; offset < files.length;) {
+    const batch: HelperFile[] = [];
+    let characters = resolve(archive).length + 256;
+    while (offset < files.length && batch.length < 128) {
+      const file = files[offset]!;
+      if (batch.length && characters + file.raw.length + 4 > 16000) break;
+      characters += file.raw.length + 4;
+      batch.push(file);
+      offset++;
+    }
+    await helperFiles(
+      executable,
+      [
+        "x",
+        "-t" + type,
+        "-so",
+        "-spd",
+        "-y",
+        "-bd",
+        "-bb0",
+        "-pPIKO_NO_PASSWORD",
+        "--",
+        resolve(archive),
+        ...batch.map((file) => file.raw),
+      ],
+      batch,
+      overlay,
+    );
+  }
+}
+
+export async function extractZip(
+  zipPath: string,
+  destination: string,
+  stripPrefix?: string,
+  state = extractionState(),
+  into?: string,
+  sevenZip?: string,
+): Promise<void> {
+  await noLinks(destination);
+  await mkdir(destination, { recursive: true });
+  const seen = new Set<string>(),
+    external: HelperFile[] = [];
+  await readZip(zipPath, async (entry, archive) => {
+    const raw = entry.fileName,
+      isDir = raw.endsWith("/");
+    entryBudget(state, isDir ? 0 : entry.uncompressedSize);
+    const mode = (entry.externalFileAttributes >>> 16) & 0xf000;
+    if (mode && mode !== 0x8000 && mode !== 0x4000)
+      fail("Archive links and special files are not supported");
+    if (mode && (mode === 0x4000) !== isDir)
+      fail("Archive entry type mismatch");
+    if (entry.generalPurposeBitFlag & 1)
+      fail("Encrypted ZIP entries are not supported");
+    // TAR tools conventionally include a harmless ./ directory prefix.
+    let path = isDir ? raw.slice(0, -1) : raw;
+    while (path.startsWith("./")) path = path.slice(2);
+    if (path === "." && isDir) return;
+    relativeFile(path);
+    if (stripPrefix) {
+      if (path === stripPrefix && isDir) return;
+      if (!path.startsWith(stripPrefix + "/"))
+        fail("Archive entry is outside stripPrefix");
+      path = path.slice(stripPrefix.length + 1);
+    }
+    relativeFile(path);
+    if (into) path = into + "/" + path;
+    const normalized = path.toLowerCase();
+    if (seen.has(normalized))
+      fail("Duplicate or case-colliding ZIP entry: " + path);
+    seen.add(normalized);
+    const target = targetPath(destination, path, isDir, state);
+    await noLinks(target);
+    if (isDir) {
+      await mkdir(target, { recursive: true });
+      return;
+    }
+    await mkdir(dirname(target), { recursive: true });
+    if (!yauzlMethods.has(entry.compressionMethod)) {
+      // Decoded by 7-Zip once the walk has validated every entry.
+      if (!sevenZip)
+        fail(
+          "Unsupported ZIP compression method " +
+            entry.compressionMethod +
+            "; the verified 7-Zip helper is required",
+        );
+      external.push({ raw, path: target, size: entry.uncompressedSize });
+      return;
+    }
+    const stream = await new Promise<NodeJS.ReadableStream>((resolve, reject) =>
+      archive.openReadStream(entry, (e, s) => (e ? reject(e) : resolve(s!))),
+    );
+    let bytes = 0;
+    await pipeline(
+      stream,
+      async function* (source) {
+        for await (const chunk of source) {
+          bytes += chunk.length;
+          if (bytes > entry.uncompressedSize || bytes > state.fileLimit)
+            fail("ZIP entry exceeds declared size or extraction limit");
+          yield chunk;
+        }
+      },
+      createWriteStream(target, { flags: state.overlay ? "w" : "wx" }),
+    );
+    if (bytes !== entry.uncompressedSize) fail("ZIP entry size mismatch");
+  });
+  if (external.length)
+    await helperBatches(sevenZip!, zipPath, "zip", external, state.overlay);
 }
 
 async function extractSevenZip(
@@ -285,10 +357,7 @@ async function extractSevenZip(
     entries.push({ raw, path, directory, size });
   }
   if (!entries.length) fail("7-Zip archive contains no usable entries");
-  // Keep archive order and divide stdout using the already-validated lengths.
-  // Bounded batches avoid decompressing the same solid block once per file;
-  // 7-Zip never receives an output directory or chooses filesystem targets.
-  const files: { raw: string; path: string; size: number }[] = [];
+  const files: HelperFile[] = [];
   for (const entry of entries) {
     const target = inside(destination, join(destination, entry.path));
     await noLinks(target);
@@ -298,35 +367,7 @@ async function extractSevenZip(
       files.push({ raw: entry.raw, path: target, size: entry.size });
     }
   }
-  for (let offset = 0; offset < files.length;) {
-    const batch: typeof files = [];
-    let characters = resolve(archive).length + 256;
-    while (offset < files.length && batch.length < 128) {
-      const file = files[offset]!;
-      if (batch.length && characters + file.raw.length + 4 > 16000) break;
-      characters += file.raw.length + 4;
-      batch.push(file);
-      offset++;
-    }
-    await helperFiles(
-      executable,
-      [
-        "x",
-        "-t" + type,
-        "-so",
-        "-spd",
-        "-y",
-        "-bd",
-        "-bb0",
-        "-pPIKO_NO_PASSWORD",
-        "--",
-        resolve(archive),
-        ...batch.map((file) => file.raw),
-      ],
-      batch,
-      state.overlay,
-    );
-  }
+  await helperBatches(executable, archive, type, files, state.overlay);
 }
 
 async function extractInno(
@@ -557,7 +598,14 @@ export async function extractArchive(
     );
   }
   if (format === "zip")
-    return await extractZip(archivePath, destination, stripPrefix, state, into);
+    return await extractZip(
+      archivePath,
+      destination,
+      stripPrefix,
+      state,
+      into,
+      sevenZip,
+    );
   if (!sevenZip)
     fail(format + " extraction requires the verified 7-Zip helper");
   await noLinks(archivePath);

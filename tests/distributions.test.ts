@@ -1,18 +1,20 @@
 import { persistentFolder } from "../src/layout.ts";
 import { afterAll, expect, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
+import yauzl from "yauzl";
 import {
   extractArchive,
   extractionState,
   writeArtifactFile,
+  zipNeedsSevenZip,
 } from "../src/artifacts.ts";
 import { distributionDownloads, normalizeManifest } from "../src/catalog.ts";
 import { Packages } from "../src/packages.ts";
 import { capture, exists, sha256 } from "../src/util.ts";
 import { seedSevenZip } from "./helper-fixtures.ts";
-import { ensureSevenZip } from "../src/helpers.ts";
+import { ensureSevenZip, sevenZipRelease } from "../src/helpers.ts";
 import { emptyState } from "../src/store.ts";
 import { checkSource } from "../scripts/check-source.ts";
 import type { Download, Distribution, Manifest } from "../src/types.ts";
@@ -77,6 +79,40 @@ for (const format of ["tar", "tar.gz", "tar.xz", "7z", "zip"] as const) {
       { cwd: join(work, "fixture-input") },
     );
   fixtures[format] = path;
+}
+// 7z a -tzip -m0=LZMA writes ZIP method 14, which yauzl cannot decode; only
+// the verified 7-Zip helper can. Compressible content keeps every file LZMA.
+const lzmaInput = join(work, "lzma-input"),
+  lzmaZip = join(work, "fixture.zip.lzma"),
+  lzmaFiles = {
+    "tool.exe": "fixture executable\n".repeat(97),
+    "data/settings.ini": "[General]\nPortable=true\n".repeat(311),
+    "data/big.bin": "0123456789abcdef\n".repeat(8192),
+  };
+for (const [path, text] of Object.entries(lzmaFiles)) {
+  await mkdir(dirname(join(lzmaInput, "top", path)), { recursive: true });
+  await writeFile(join(lzmaInput, "top", path), text);
+}
+await capture(sevenZip, ["a", "-tzip", "-mm=LZMA", lzmaZip, "top"], {
+  cwd: lzmaInput,
+});
+async function zipMethods(path: string): Promise<number[]> {
+  const methods: number[] = [];
+  await new Promise<void>((resolve, reject) =>
+    yauzl.open(path, { lazyEntries: true }, (error, archive) => {
+      if (error || !archive) return reject(error);
+      archive.on("error", reject);
+      archive.on("end", resolve);
+      archive.on("entry", (entry) => {
+        // Directory entries carry no data; only file methods matter.
+        if (!entry.fileName.endsWith("/"))
+          methods.push(entry.compressionMethod);
+        archive.readEntry();
+      });
+      archive.readEntry();
+    }),
+  );
+  return methods;
 }
 afterAll(async () => {
   server.stop(true);
@@ -187,7 +223,78 @@ for (const format of ["zip", "tar", "tar.gz", "tar.xz", "7z"] as const)
       await readFile(join(p.root, installation.dir, "tools/tool.exe"), "utf8"),
     ).toBe("fixture executable");
     expect(state.defaults).toEqual({});
+    // A Stored/Deflate ZIP never asks for the 7-Zip helper.
+    if (format === "zip")
+      expect(await exists(join(p.root, "apps/piko/helpers/7zip"))).toBe(false);
   });
+
+test("ZIP method 14 is decoded by the verified 7-Zip helper, which is prepared only when an archive needs it", async () => {
+  // The regular fixture uses Stored/Deflate only: no helper is involved.
+  for (const method of await zipMethods(fixtures.zip!))
+    expect([0, 8]).toContain(method);
+  expect(await zipNeedsSevenZip(fixtures.zip!)).toBe(false);
+  expect(await zipMethods(lzmaZip)).toEqual([14, 14, 14]);
+  expect(await zipNeedsSevenZip(lzmaZip)).toBe(true);
+  // Without the helper the directory walk still validates every entry and
+  // then names what is missing; no file content is decoded.
+  const unaided = join(work, "lzma-unaided");
+  await expect(
+    extractArchive(lzmaZip, "zip", unaided, "top", undefined, "tools"),
+  ).rejects.toThrow(
+    "Unsupported ZIP compression method 14; the verified 7-Zip helper is required",
+  );
+  for (const path of Object.keys(lzmaFiles))
+    expect(await exists(join(unaided, "tools", path))).toBe(false);
+  const root = join(work, "lzma-aided");
+  await extractArchive(
+    lzmaZip,
+    "zip",
+    root,
+    "top",
+    extractionState(),
+    "tools",
+    sevenZip,
+  );
+  for (const [path, text] of Object.entries(lzmaFiles))
+    expect(await readFile(join(root, "tools", path), "utf8")).toBe(text);
+  // A compiled installation prepares the helper on demand: the seed only
+  // fills the artifact cache, the helper directory appears with the ZIP.
+  artifacts.set("fixture.zip.lzma", await readFile(lzmaZip));
+  publish(
+    {
+      ...download("fixture.zip.lzma", "zip", {
+        stripPrefix: "top",
+        into: "tools",
+      }),
+      bin: { tool: "tools/tool.exe" },
+    },
+    "lzma",
+  );
+  const p = await manager();
+  await seedSevenZip(p.root);
+  const child = Bun.spawn(
+    [join(import.meta.dir, "../dist/piko.exe"), "install", "main/lzma@1.0.0"],
+    {
+      env: { ...process.env, PIKO_HOME: p.root },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const error = await new Response(child.stderr).text();
+  if ((await child.exited) !== 0) throw new Error(error);
+  const state = await p.store.read(),
+    installation = Object.values(state.installs)[0]!;
+  expect(installation.verified).toBe(true);
+  for (const [path, text] of Object.entries(lzmaFiles))
+    expect(
+      await readFile(join(p.root, installation.dir, "tools", path), "utf8"),
+    ).toBe(text);
+  expect(
+    await exists(
+      join(p.root, "apps/piko/helpers/7zip", sevenZipRelease.version),
+    ),
+  ).toBe(true);
+});
 
 test("multiple verified downloads merge shared directories and config seeds survive reinstall/uninstall", async () => {
   artifacts.set("one.zip", await readFile(fixtures.zip!));

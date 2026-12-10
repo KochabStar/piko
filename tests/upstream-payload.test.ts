@@ -9,11 +9,13 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { prepareUpstreamManifest } from "../src/upstream-payload.ts";
 import { distributionDownloads } from "../src/catalog.ts";
 import { emptyState } from "../src/store.ts";
-import { exists, sha256 } from "../src/util.ts";
+import { exists, sha256, capture } from "../src/util.ts";
+import { seedSevenZip } from "./helper-fixtures.ts";
+import { ensureSevenZip, sevenZipRelease } from "../src/helpers.ts";
 import {
   applicationFiles,
   epicApplicationFiles,
@@ -455,6 +457,89 @@ test("ZIP requirements, reserved paths and shared expanded quota are checked bef
     ).rejects.toThrow("reserved");
   });
 });
+
+test("an LZMA ZIP payload prepares the verified 7-Zip helper on demand", async () => {
+  // 7z a -tzip -m0=LZMA writes ZIP method 14, which yauzl cannot decode.
+  const source = join(work, "lzma-source");
+  await seedSevenZip(source);
+  const sevenZip = await ensureSevenZip(source, emptyState()),
+    input = join(work, "lzma-input"),
+    archive = join(work, "lzma.zip"),
+    files = {
+      "tool.exe": "MZ" + "fixture executable\n".repeat(501),
+      "assets/data.json": '{"fixture":true},'.repeat(1009) + "0",
+    };
+  for (const [path, text] of Object.entries(files)) {
+    await mkdir(dirname(join(input, path)), { recursive: true });
+    await writeFile(join(input, path), text);
+  }
+  await capture(
+    sevenZip,
+    ["a", "-tzip", "-mm=LZMA", archive, "tool.exe", "assets/data.json"],
+    { cwd: input },
+  );
+  const payload = await readFile(archive),
+    current = manifest();
+  current.platforms["windows-x64"] = {
+    url: "https://example.com/old.zip",
+    sha256: "1".repeat(64),
+    format: "zip",
+    bin: { tool: "tool.exe" },
+  };
+  const lzmaRule = { ...rule, required: ["assets/data.json"] };
+  await serve(payload, async (url) => {
+    const root = join(work, "lzma-validated");
+    await seedSevenZip(root);
+    const next = await prepareUpstreamManifest(
+      root,
+      emptyState(),
+      current,
+      candidate(url),
+      lzmaRule,
+    );
+    expect(
+      distributionDownloads(next.platforms["windows-x64"])[0]!.sha256,
+    ).toBe(sha256(payload));
+    expect(
+      await exists(
+        join(root, "apps/piko/helpers/7zip", sevenZipRelease.version),
+      ),
+    ).toBe(true);
+  });
+  // A Stored/Deflate ZIP never prepares the helper, even from a seeded cache.
+  await serve(
+    zip({ "tool.exe": "MZdata", "assets/data.json": "{}" }),
+    async (url) => {
+      const root = join(work, "lzma-plain");
+      await seedSevenZip(root);
+      await prepareUpstreamManifest(
+        root,
+        emptyState(),
+        current,
+        candidate(url),
+        lzmaRule,
+      );
+      expect(await exists(join(root, "apps/piko/helpers/7zip"))).toBe(false);
+    },
+  );
+  // Offline, the helper is an artifact like any other and must be cached.
+  const offline = join(work, "lzma-offline");
+  await mkdir(join(offline, "cache/artifacts"), { recursive: true });
+  await writeFile(join(offline, "cache/artifacts", sha256(payload)), payload);
+  await serve(payload, async (url, requests) => {
+    await expect(
+      prepareUpstreamManifest(
+        offline,
+        emptyState(),
+        current,
+        candidate(url, { sha256: sha256(payload) }),
+        lzmaRule,
+        { offline: true },
+      ),
+    ).rejects.toThrow("Offline artifact cache miss");
+    expect(requests()).toBe(0);
+  });
+}, 30000);
 
 test("multiple independent downloads retain their own exact digest and share output collision checks", async () => {
   const payload = zip({ "tool.exe": "MZdata" });

@@ -28,6 +28,7 @@ import {
   extractArchive,
   extractionState,
   writeArtifactFile,
+  zipNeedsSevenZip,
 } from "../artifacts.ts";
 import {
   commandName,
@@ -724,6 +725,15 @@ export async function installPackage(
             detail: `${download.format}; artifact ${n + 1}/${downloads.length}`,
           });
           const format = download.format;
+          // yauzl decodes only Stored and Deflate; an archive that needs another
+          // method (7z a -tzip -m0=LZMA writes method 14) is read by the verified
+          // 7-Zip helper, which is prepared only when the downloaded ZIP needs it.
+          if (
+            format === "zip" &&
+            !sevenZip &&
+            (await zipNeedsSevenZip(archive))
+          )
+            sevenZip = await ensureSevenZip(ops.root, state, offline);
           const previousOverlay = extraction.overlay;
           extraction.overlay = download.overlay === true;
           try {

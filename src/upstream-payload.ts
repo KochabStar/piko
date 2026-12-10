@@ -13,7 +13,11 @@ import { join } from "node:path";
 import { artifactBytes } from "./cache.ts";
 import { distributionDownloads, normalizeManifest } from "./catalog.ts";
 import { downloadArtifact, type ArtifactIdentity } from "./downloader.ts";
-import { extractionState, writeArtifactFile } from "./artifacts.ts";
+import {
+  extractionState,
+  writeArtifactFile,
+  zipNeedsSevenZip,
+} from "./artifacts.ts";
 import { ensureInnoUnpacker, ensureSevenZip } from "./helpers.ts";
 import { ensureInstallerTool } from "./installer-tools.ts";
 import { helperOutput } from "./helpers-process.ts";
@@ -271,6 +275,15 @@ export async function prepareUpstreamManifest(
       } else {
         const layoutScratch = join(scratch, "layout-" + n);
         await mkdir(layoutScratch);
+        // yauzl decodes only Stored and Deflate; an archive that needs another
+        // method (7z a -tzip -m0=LZMA writes method 14) is read by the verified
+        // 7-Zip helper, which is prepared only when the downloaded ZIP needs it.
+        if (
+          download.format === "zip" &&
+          !tools.sevenZip &&
+          (await zipNeedsSevenZip(artifact.file))
+        )
+          tools.sevenZip = await ensureSevenZip(root, state, options.offline);
         await extractUpstreamArchive(
           artifact.file,
           download,
