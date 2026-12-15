@@ -12,14 +12,8 @@ import { selectedEnvironment } from "../environment.ts";
 import { npmContext, resolveNpm } from "../npm.ts";
 import { commandName, fail, publicEndpoint } from "../util.ts";
 import { installed } from "./shared.ts";
-import type {
-  CatalogPackage,
-  Index,
-  Install,
-  Selection,
-  Source,
-} from "../types.ts";
-import type { PackagesContext } from "./context.ts";
+import type { CatalogPackage, Install, Selection, Source } from "../types.ts";
+import type { PackagesContext, SourceIndexes } from "./context.ts";
 
 export type AvailablePackage = {
   source: Source;
@@ -175,7 +169,7 @@ export async function outdated(
     ([key]) => !filter || key === filter.key,
   );
   const results: OutdatedResult[] = [];
-  const indexes = new Map<string, { source: Source; index: Index }>();
+  const indexes: SourceIndexes = new Map();
   const resolution = resolutionSession();
   for (const [key, selection] of selected.sort(([a], [b]) =>
     a.localeCompare(b),
@@ -239,13 +233,12 @@ export async function outdated(
         let cached = indexes.get(original.identity);
         if (!cached) {
           const source = structuredClone(original);
-          cached = {
-            source,
-            index: await ensureSourceIndex(ops.root, source, { refresh: true }),
-          };
+          cached = ensureSourceIndex(ops.root, source, { refresh: true }).then(
+            (index) => ({ source, index }),
+          );
           indexes.set(source.identity, cached);
         }
-        const { source, index } = cached;
+        const { source, index } = await cached;
         const entry = index.packages[i.name];
         if (!entry) fail("Package is no longer listed by its original source");
         const manifest = await resolvePackageManifest(

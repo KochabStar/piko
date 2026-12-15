@@ -15,7 +15,7 @@ afterAll(() =>
   rm(work, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }),
 );
 
-async function fixture() {
+async function fixture(packageNames = names) {
   let latest = "1.0.0";
   let unavailable = false;
   let changedManifest = false;
@@ -33,7 +33,7 @@ async function fixture() {
           : Response.json({
               schemaVersion: 1,
               packages: Object.fromEntries(
-                names.map((name) => [
+                packageNames.map((name) => [
                   name,
                   {
                     latest,
@@ -47,7 +47,9 @@ async function fixture() {
             });
       if (path === "/file.exe") return new Response(bytes);
       if (path === "/relocated.exe") return new Response(bytes);
-      const match = /^\/(alpha|beta|gamma)-(1\.[01]\.0)\.json$/.exec(path);
+      const match = /^\/(alpha|beta|gamma|delta)-(1\.[01]\.0)\.json$/.exec(
+        path,
+      );
       if (!match) return new Response("missing", { status: 404 });
       const [, name, version] = match;
       return Response.json({
@@ -70,7 +72,7 @@ async function fixture() {
     const root = await mkdtemp(join(work, "home-"));
     const packages = new Packages(root);
     await packages.addSource("main", `http://127.0.0.1:${server.port}/`);
-    for (const name of names) {
+    for (const name of packageNames) {
       await packages.install(`main/${name}`);
       await packages.use(`main/${name}@latest`);
     }
@@ -153,6 +155,39 @@ test("unchanged batches refresh once and persist only source metadata without re
     expectSourceMetadataOnly(after, await f.packages.store.read());
   } finally {
     f.server.stop(true);
+  }
+});
+
+test("a failed source does not block another source in previews or updates", async () => {
+  const f = await fixture();
+  const other = await fixture(["delta"]);
+  try {
+    await f.packages.addSource(
+      "other",
+      `http://127.0.0.1:${other.server.port}/`,
+    );
+    await f.packages.install("other/delta");
+    await f.packages.use("other/delta@latest");
+    f.failSource();
+    other.publish();
+    const preview = await f.packages.updateAll(true);
+    expect(preview.find((r) => r.package === "other/delta")?.candidate).toBe(
+      "1.1.0",
+    );
+    expect(f.requests.get("/index.json")).toBe(1);
+    const rows = await f.packages.updateAll();
+    expect(rows.filter((r) => r.status === "failed")).toHaveLength(
+      names.length,
+    );
+    expect(rows.find((r) => r.package === "other/delta")).toMatchObject({
+      status: "updated",
+      version: "1.1.0",
+    });
+    expect(f.requests.get("/index.json")).toBe(2);
+    await f.packages.update("other/delta");
+  } finally {
+    f.server.stop(true);
+    other.server.stop(true);
   }
 });
 

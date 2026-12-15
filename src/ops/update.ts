@@ -61,11 +61,13 @@ async function refreshUpdateSources(
           label: "Refresh source",
           detail: source.alias,
         });
-        const index = await refresh(ops.root, source);
-        indexes.set(
-          source.identity,
-          Promise.resolve({ source: structuredClone(source), index }),
-        );
+        const snapshot = refresh(ops.root, source).then((index) => ({
+          source: structuredClone(source),
+          index,
+        }));
+        indexes.set(source.identity, snapshot);
+        // Keep the rejection for packages using this source and continue refreshing.
+        await snapshot.catch(() => undefined);
       }
     },
     { skipUnchanged: true },
@@ -144,6 +146,7 @@ export async function updatePackage(
       )
     )
       fail("Original source is not configured; restore it before updating");
+    if (previous.kind !== "npm") await indexes.get(previous.source.identity);
     await bindOperation(ops.store, {
       kind: "update",
       packageId: previous.key,
