@@ -1,3 +1,4 @@
+import { migrateFlClashHelper } from "../flclash.ts";
 import { join } from "node:path";
 import { report } from "../progress.ts";
 import { parseSpec } from "../catalog.ts";
@@ -6,7 +7,7 @@ import {
   resolvePackageManifest,
   resolutionSession,
 } from "../package-resolution.ts";
-import { compareVersions } from "../upstream.ts";
+import { compareVersions, MissingWindowsAsset } from "../upstream.ts";
 import { dependencyStatus, type DependencyCheck } from "../dependencies.ts";
 import { selectedEnvironment } from "../environment.ts";
 import { npmContext, resolveNpm } from "../npm.ts";
@@ -266,9 +267,15 @@ export async function outdated(
                 )
               ).version;
         const platform = manifest.platforms["windows-x64"]!;
+        const migrateHelper =
+          row.candidate !== i.version &&
+          (await migrateFlClashHelper(ops.root, state, i, platform.admin));
+        if (migrateHelper)
+          row.reason =
+            "Migrate FlClash helper from an Administrator terminal: piko update flclash --approve-admin";
         if (
           row.candidate !== i.version &&
-          (state.admin?.[i.id]?.action === "install" ||
+          ((state.admin?.[i.id]?.action === "install" && !migrateHelper) ||
             (state.desktop?.[key] &&
               JSON.stringify(state.desktop[key]!.declaration) !==
                 JSON.stringify(platform.desktop)))
@@ -331,7 +338,11 @@ export async function outdated(
         row.reason =
           "Source/request now resolves to an older version; nothing was changed";
     } catch (error) {
-      row.status = "blocked";
+      row.status =
+        error instanceof MissingWindowsAsset &&
+        compareVersions(error.version, i.version) > 0
+          ? "pending"
+          : "blocked";
       row.reason = error instanceof Error ? error.message : String(error);
     }
     results.push(row);

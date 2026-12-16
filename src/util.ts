@@ -1,3 +1,4 @@
+import { downloadProxy } from "./download-proxy.ts";
 import { createHash } from "node:crypto";
 import {
   isQQDownload,
@@ -284,6 +285,7 @@ async function followRedirects(
     timer.unref?.();
     try {
       response = await fetch(url, {
+        proxy: downloadProxy(url),
         redirect: "manual",
         method: options.method,
         headers: options.headers,

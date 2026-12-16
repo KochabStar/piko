@@ -1,3 +1,5 @@
+import { migrateFlClashHelper } from "../flclash.ts";
+import { MissingWindowsAsset, compareVersions } from "../upstream.ts";
 import { report } from "../progress.ts";
 import { join } from "node:path";
 import { npmContext } from "../npm.ts";
@@ -216,7 +218,13 @@ export async function updatePackage(
     const currentState = await ops.store.read();
     const admin = currentState.receipts?.[target.id]?.admin;
     if (
-      target.admin?.required &&
+      (target.admin?.required ||
+        (await migrateFlClashHelper(
+          ops.root,
+          currentState,
+          previous,
+          target.admin,
+        ))) &&
       (admin?.install?.status !== "completed" || admin.remove !== undefined)
     ) {
       const exact =
@@ -344,6 +352,19 @@ export async function updateAll(
         version: updated.version,
       });
     } catch (error) {
+      if (
+        error instanceof MissingWindowsAsset &&
+        compareVersions(error.version, before.version) > 0
+      ) {
+        results.push({
+          package: spec,
+          request: selection.request,
+          status: "pending",
+          version: before.version,
+          reason: error.message,
+        });
+        continue;
+      }
       results.push({
         package: spec,
         request: selection.request,

@@ -222,7 +222,7 @@ test("selected missing or duplicate assets fail without falling back to an older
       baseline,
       githubNetwork([release("2.0.0", { assets: [] }), release("1.4.3")]),
     ),
-  ).rejects.toThrow("Missing or ambiguous");
+  ).rejects.toThrow("No matching Windows asset for upstream 2.0.0");
   const asset = (release("2.0.0").assets as unknown[])[0];
   await expect(
     discover(
@@ -230,7 +230,7 @@ test("selected missing or duplicate assets fail without falling back to an older
       baseline,
       githubNetwork([release("2.0.0", { assets: [asset, asset] })]),
     ),
-  ).rejects.toThrow("Missing or ambiguous");
+  ).rejects.toThrow("Ambiguous Windows release asset for upstream 2.0.0");
   expect(
     (
       await discover(

@@ -46,6 +46,18 @@ piko help install                 # 某条命令的参数和示例
 
 支持精确版本、主／次版本、`latest` 和源声明的渠道。npm CLI 使用 `npm:<包名>`，安装前需先安装并选择受管理的 Node/npm，例如 `piko use npm:prettier@latest`。
 
+## 网络和更新检查
+
+下载优先使用 Bun 的 `HTTPS_PROXY`、`HTTP_PROXY` 和 `NO_PROXY` 环境配置。未设置代理环境变量时，Piko 会读取当前用户已启用的 Windows 手动代理和例外列表。每次启动读取一次，不解析 PAC 脚本。关闭 Windows 手动代理后，Piko 不会使用残留的代理地址。
+
+当 GitHub 的较新版本没有匹配的 Windows 安装包时，`piko outdated` 和批量更新显示 `pending`，保留已安装版本。下次运行会重新检查。出现多个匹配文件仍会报错。
+
+### FlClash 虚拟网卡
+
+未启用辅助服务时，FlClash 可以按普通应用更新。已启用服务时，在管理员终端运行 `piko update flclash --approve-admin`，Piko 会同时迁移辅助服务和匹配的核心。未授权时保留原版本。升级涉及服务重启，网络可能短暂中断。服务安装失败时不会选择新版本，但已完成的系统操作不会自动回滚。
+
+从 0.9.6 开始，官方辅助程序将服务部署在 `Program Files\FlClashHelperService`。升级脚本检查服务路径、所属用户、辅助程序和核心摘要。旧版服务仍引用的安装目录会受到清理保护。
+
 ## 使用边界
 
 - 默认软件源是 [piko-source](https://github.com/KochabStar/piko-source)，不兼容 Scoop bucket，不接管已有的外部安装。

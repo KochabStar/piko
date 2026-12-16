@@ -189,11 +189,14 @@ class ServiceEffects extends WindowsEffects {
     return this.allowAdmin;
   }
 }
-async function serviceFixture() {
+async function serviceFixture(flclash = false) {
   const root = join(work, crypto.randomUUID());
   const effects = new ServiceEffects(join(root, "external"));
   const p = new Packages(root, effects);
-  const name = "service-" + crypto.randomUUID().slice(0, 8);
+  const name = flclash
+    ? "flclash"
+    : "service-" + crypto.randomUUID().slice(0, 8);
+  const scriptPath = flclash ? "piko-flclash-helper.ps1" : "service.ps1";
   const script = `param([string]$Action,[string]$Data,[string]$Version)
 $ErrorActionPreference='Stop'
 $null=[IO.Directory]::CreateDirectory($Data)
@@ -207,7 +210,7 @@ if(Test-Path -LiteralPath (Join-Path $Data ('fail-'+$Action+'-'+$Version))){thro
 `;
   const action = (verb: string) => ({
     kind: "powershell" as const,
-    path: "service.ps1",
+    path: scriptPath,
     args: [verb, "{persist}/data", "{version}"],
   });
   const manifest: Manifest = {
@@ -222,9 +225,9 @@ if(Test-Path -LiteralPath (Join-Path $Data ('fail-'+$Action+'-'+$Version))){thro
         file: "bootstrap.ps1",
         bin: {},
         persist: ["data"],
-        configFiles: { "service.ps1": script },
+        configFiles: { [scriptPath]: script },
         admin: {
-          required: true,
+          required: !flclash,
           install: action("install"),
           remove: action("remove"),
         },
@@ -344,6 +347,30 @@ test("update --approve-admin migrates the required service and selects in one co
   expect(state.admin?.[install.id]?.action).toBe("remove");
   await p.use(spec + "@latest");
 }, 30000);
+
+test("approved optional FlClash helper follows two successive updates", async () => {
+  const { p, manifest, spec, install, approve, data } =
+    await serviceFixture(true);
+  await approve("1.0.0");
+  await p.use(spec + "@latest");
+  for (const version of ["2.0.0", "3.0.0"]) {
+    manifest.version = version;
+    const before = (await p.store.read()).defaults[install.key]!;
+    await expect(p.update(spec)).rejects.toThrow("--approve-admin");
+    expect((await p.store.read()).defaults[install.key]).toEqual(before);
+    const target = await p.update(spec, { approveAdmin: true });
+    const state = await p.store.read();
+    expect(state.defaults[install.key]).toMatchObject({
+      id: target.id,
+      request: "latest",
+    });
+    expect(state.admin?.[before.id]?.action).toBe("remove");
+    expect(state.admin?.[target.id]?.status).toBe("completed");
+    expect(await readFile(join(data, "events"), "utf8")).toContain(
+      "install:" + version,
+    );
+  }
+}, 45000);
 
 test("execution declarations reject mutable scripts, missing persistent outputs and shell-string execution", async () => {
   const { m } = await fixture();

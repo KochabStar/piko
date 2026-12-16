@@ -652,6 +652,12 @@ function steamKV(text: string) {
   return body(0);
 }
 
+export class MissingWindowsAsset extends Error {
+  constructor(readonly version: string) {
+    super("No matching Windows asset for upstream " + version);
+  }
+}
+
 export async function discover(
   input: UpstreamRule,
   current: Manifest,
@@ -866,9 +872,11 @@ export async function discover(
     }
     const selected = choose(found),
       { release, asset } = selected;
+    if (!selected.assets.length)
+      throw new MissingWindowsAsset(selected.version);
     requireThat(
       selected.assets.length === 1 && asset,
-      "Missing or ambiguous Windows release asset",
+      "Ambiguous Windows release asset for upstream " + selected.version,
     );
     requireThat(
       found.filter(

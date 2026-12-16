@@ -1,3 +1,4 @@
+import { protectFlClashHelper } from "../flclash.ts";
 import semver from "semver";
 import { mkdir, rename } from "node:fs/promises";
 import { join } from "node:path";
@@ -178,6 +179,7 @@ export async function versionCleanupPlan(
           await checkPersistentLinkMappings(ops.root, i, {
             reconcile: false,
           });
+          await protectFlClashHelper(ops.root, i);
           const users = await installationUsers(
             ops.root,
             i,

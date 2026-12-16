@@ -1,3 +1,4 @@
+import { migrateFlClashHelper } from "../flclash.ts";
 import { mkdir, writeFile, lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { report } from "../progress.ts";
@@ -325,9 +326,26 @@ export async function installPackage(
             const platform = proposed.platforms["windows-x64"]!;
             const previous = options.updateFrom;
             if (previous && proposed.version !== previous.version) {
+              const migrateHelper = await migrateFlClashHelper(
+                ops.root,
+                state,
+                previous,
+                platform.admin,
+              );
+              if (
+                migrateHelper &&
+                (!options.approveAdmin ||
+                  !(await (
+                    ops.effectsBackend ?? new WindowsEffects()
+                  ).elevated()))
+              )
+                fail(
+                  "Keep the current FlClash service and version until you run piko update flclash --approve-admin in an Administrator terminal",
+                );
               if (
                 (state.admin?.[previous.id]?.action === "install" &&
-                  !platform.admin?.required) ||
+                  !platform.admin?.required &&
+                  !migrateHelper) ||
                 (state.desktop?.[previous.key] &&
                   JSON.stringify(state.desktop[previous.key]!.declaration) !==
                     JSON.stringify(platform.desktop))

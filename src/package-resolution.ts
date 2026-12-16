@@ -45,6 +45,25 @@ import type {
  * install surface are literally unchanged; an official repository transfer
  * moves download URLs while every digest and declaration stays the same.
  */
+// 0.9.6 was already discoverable with the old optional helper script before
+// it was indexed. Never replace that script in a live install at the same version.
+export function retainFlClashRecipe(saved: Manifest, next: Manifest): boolean {
+  if (next.name !== "flclash" || next.version !== "0.9.6") return false;
+  const old = saved.platforms["windows-x64"]!;
+  const current = next.platforms["windows-x64"]!;
+  if (
+    old.admin?.install.path !== "piko-service.ps1" ||
+    current.admin?.install.path !== "piko-flclash-helper.ps1"
+  )
+    return false;
+  const copy = structuredClone(next);
+  Object.assign(copy.platforms["windows-x64"]!, {
+    admin: old.admin,
+    configFiles: old.configFiles,
+  });
+  return JSON.stringify(saved) === JSON.stringify(copy);
+}
+
 export function samePayload(previous: Manifest, next: Manifest): boolean {
   if (
     previous.schemaVersion !== next.schemaVersion ||
@@ -450,6 +469,11 @@ export async function resolvePackageManifest(
           );
           let reissue = !saved;
           if (saved && JSON.stringify(saved) !== JSON.stringify(baseline)) {
+            if (
+              options.currentVersion === saved.version &&
+              retainFlClashRecipe(saved, baseline)
+            )
+              return saved;
             if (!samePayload(saved, baseline))
               fail(
                 "Installed version has different manifest content; refusing overwrite",
@@ -498,17 +522,12 @@ export async function resolvePackageManifest(
         fail(
           "Publisher trust requires an upstream strong digest or declared signature",
         );
-      if (options.preview)
-        return await prepareUpstreamManifest(
-          root,
-          state,
-          baseline,
-          candidate,
-          rule,
-          { preview: true },
-        );
       const path = exactPath(root, source, name, candidate.version);
-      const saved = await savedManifest(root, source, name, candidate.version);
+      // PE-derived versions can differ from the version in the feed.
+      const saved =
+        options.preview && derivesVersion
+          ? undefined
+          : await savedManifest(root, source, name, candidate.version);
       let manifest: Manifest;
       let boundIdentity: ArtifactIdentity | undefined;
       if (saved) {
@@ -533,8 +552,18 @@ export async function resolvePackageManifest(
           fail(
             "Published upstream version has different content; refusing overwrite",
           );
+        if (options.preview) return saved;
         manifest = saved;
       } else {
+        if (options.preview)
+          return await prepareUpstreamManifest(
+            root,
+            state,
+            baseline,
+            candidate,
+            rule,
+            { preview: true },
+          );
         manifest = await prepareUpstreamManifest(
           root,
           state,

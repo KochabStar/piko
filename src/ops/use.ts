@@ -5,6 +5,7 @@ import {
 } from "../desktop.ts";
 import { chooseVersion, parseSpec } from "../catalog.ts";
 import { ensureSourceIndex, readSourceIndex } from "../source-fetch.ts";
+import { migrateFlClashHelper } from "../flclash.ts";
 import { upgradeState } from "../store.ts";
 import { checkPersistentFileMappings } from "../persistence.ts";
 import { persistentExecutable } from "../execution.ts";
@@ -33,6 +34,19 @@ export async function select(
     fail(
       "Run and approve this version's bootstrap before selecting generated commands",
     );
+  const prior = state.defaults[key];
+  const previous = prior && state.installs[prior.id];
+  const approval = state.receipts?.[id]?.admin;
+  if (
+    previous &&
+    previous.id !== id &&
+    (approval?.install?.status !== "completed" ||
+      approval.remove !== undefined) &&
+    (await migrateFlClashHelper(ops.root, state, previous, install.admin))
+  )
+    fail(
+      `Migrate the FlClash helper before switching versions: piko system ${install.source.alias}/${install.name}@${install.version} --upgrade --approve-admin`,
+    );
   await carryDesktopIntegration(ops.root, state, install, ops.effectsBackend);
   if (
     install.admin?.required &&
@@ -54,7 +68,6 @@ export async function select(
     )
   )
     fail("Remove system integration before switching versions");
-  const prior = state.defaults[key];
   const enabled = noCommands
     ? []
     : (prior?.commands ?? Object.keys(install.bins));

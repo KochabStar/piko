@@ -1,3 +1,4 @@
+import { protectFlClashHelper } from "../flclash.ts";
 import semver from "semver";
 import { mkdir, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -145,6 +146,7 @@ export async function uninstallPackage(
             () => revokeInstallReceipt(ops.store, state, installation),
           );
           // A managed service may hold the payload open: stop/revoke it before checking users.
+          await protectFlClashHelper(ops.root, installation);
           const users = await installationUsers(
             ops.root,
             installation,

@@ -158,6 +158,13 @@ test("existing CLI updates a frozen source to an unindexed release and retains l
   expect(state.installs[state.defaults[old.key]!.id]!.version).toBe("2.0.0");
   expect(state.defaults[old.key]!.request).toBe("latest");
   const downloads = f.requests.get("/file-2.0.0.exe");
+  expect((await f.packages.outdated())[0]?.status).toBe("current");
+  f.settings.digest = "1".repeat(64);
+  expect((await f.packages.outdated())[0]).toMatchObject({
+    status: "blocked",
+    reason: expect.stringContaining("different content"),
+  });
+  f.settings.digest = "";
   await cli(f.packages.root, ["update", "main/alpha", "--json"]);
   expect(f.requests.get("/file-2.0.0.exe")).toBe(downloads);
   await cli(f.packages.root, ["use", "main/alpha@1.0.0", "--json"]);
