@@ -17,6 +17,7 @@ import {
   sourceIdentity,
 } from "../src/store.ts";
 import {
+  bindOperation,
   decodeOperationState,
   operationPath,
   pendingOperations,
@@ -160,6 +161,37 @@ test("extract process kill preserves a validated journal and rollback removes on
   expect(await exists(join(store.root, "staging", "extract-owned"))).toBe(
     false,
   );
+});
+
+test("an interrupted inline npm build can only be explicitly discarded, never replayed", async () => {
+  const store = await isolated("npm-interrupted");
+  const stage = join(store.root, "staging", "npm-interrupted");
+  const spec = "npm:fixture@1.0.0";
+  const journal = await runOperation(store, "update", spec, {}, async () => {
+    await bindOperation(store, {
+      kind: "install",
+      spec,
+      source: { type: "npm" },
+    });
+    await trackOperationFile(store, stage);
+    await mkdir(stage, { recursive: true });
+    return checkpoint(
+      store,
+      "npm/scripts",
+      async () => (await pendingOperations(store.root))[0]!,
+    );
+  });
+  await atomicJson(operationPath(store.root, journal), journal);
+  await orphan(store);
+  for (const mode of ["resume", "rollback"] as const)
+    expect((await recoverOperations(store, { mode }))[0]?.status).toBe(
+      "blocked",
+    );
+  const result = await recoverOperations(store, { mode: "discard" });
+  expect(result[0]?.status).toBe("discarded");
+  expect(await pendingOperations(store.root)).toHaveLength(0);
+  expect(await exists(stage)).toBe(true);
+  expect(await store.readCommitted()).toEqual(emptyState());
 });
 
 test("state binding drift blocks rollback before deleting staging", async () => {

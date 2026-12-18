@@ -221,6 +221,32 @@ test("slow source refresh keeps dot animation alive without verbose logs and alw
   expect(plain).toBe("");
 });
 
+test("script review pauses the spinner on a clean line until the next stage", async () => {
+  let out = "";
+  const ui = new ProgressRenderer({
+    write: (s) => {
+      out += s;
+    },
+    tty: true,
+    color: false,
+    columns: 100,
+  });
+  try {
+    ui.event({ kind: "stage", label: "Verify npm graph and snapshot" });
+    ui.event({ kind: "pause" });
+    expect(out.endsWith("\r\x1b[2K")).toBe(true);
+    out += "Run scripts? [y/N] ";
+    const prompt = out;
+    await Bun.sleep(250);
+    expect(out).toBe(prompt);
+    out += "y\n";
+    ui.event({ kind: "stage", label: "Run approved scripts" });
+    expect(out.slice(prompt.length)).toContain("Run approved scripts");
+  } finally {
+    ui.close(true);
+  }
+});
+
 test("source refresh emits its waiting stage before network headers arrive", async () => {
   let delay = false,
     requested = false,

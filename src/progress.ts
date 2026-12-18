@@ -8,6 +8,7 @@ import {
 } from "./terminal-style.ts";
 
 export type ProgressEvent =
+  | { kind: "pause" }
   | { kind: "stage"; label: string; detail?: string }
   | { kind: "download"; received: number; total?: number; complete?: boolean }
   | { kind: "item"; package: string; index: number; total: number }
@@ -153,7 +154,13 @@ export class ProgressRenderer {
   readonly event = (event: ProgressEvent) => {
     if (this.closed) return;
     this.seen = true;
-    if (event.kind === "stage") {
+    if (event.kind === "pause") {
+      if (this.active && this.options.tty) {
+        const clear = this.erase();
+        if (!this.finishStage(clear)) this.options.write(clear);
+      }
+      this.active = "";
+    } else if (event.kind === "stage") {
       if (event.label === "Resolve package" && !this.position)
         this.packageName = cleanText(event.detail ?? "");
       this.transfer = undefined;

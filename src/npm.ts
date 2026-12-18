@@ -5,7 +5,6 @@ import { selectedNode } from "./windows.ts";
 import {
   capture,
   commandName,
-  exists,
   fail,
   noLinks,
   npmName,
@@ -16,8 +15,9 @@ import {
 } from "./util.ts";
 import { chooseVersion } from "./catalog.ts";
 import { validateNpmLock } from "./npm-lock.ts";
+import { readNpmGraph, type NpmScript } from "./scripts.ts";
 import { sourceIdentity } from "./store.ts";
-import type { Source, State, Bin, Install } from "./types.ts";
+import type { Source, State, Bin } from "./types.ts";
 
 export function npmEnvironment(node: string): NodeJS.ProcessEnv {
   const env = { ...process.env };
@@ -165,7 +165,7 @@ export async function prepareNpm(
   locked?: unknown,
 ): Promise<{
   bins: Record<string, Bin>;
-  scripts: NonNullable<Install["scripts"]>;
+  scripts: NpmScript[];
   checksum: string;
   runtimeVersion: string;
   enginesNode?: string;
@@ -206,47 +206,7 @@ export async function prepareNpm(
     sha256(JSON.stringify(lock)) !== sha256(JSON.stringify(locked))
   )
     fail("npm ci changed the locked dependency graph; refusing commit");
-  const scripts: NonNullable<Install["scripts"]> = [];
-  for (const [path, entry] of Object.entries(lock.packages)) {
-    if (!path) continue;
-    relativeFile(path);
-    if (
-      !record(entry) ||
-      entry.link ||
-      typeof entry.resolved !== "string" ||
-      typeof entry.integrity !== "string" ||
-      !/^sha(256|384|512)-/.test(entry.integrity)
-    )
-      fail("Unverifiable dependency source or integrity; refusing to commit");
-    networkUrl(entry.resolved);
-    const file = join(stage, path, "package.json");
-    await noLinks(file);
-    if (!(await exists(file))) {
-      if (entry.optional === true) continue;
-      fail("Required npm dependency is missing from installation");
-    }
-    const pkg = JSON.parse(await readFile(file, "utf8"));
-    const events: Record<string, string> = {};
-    for (const event of ["preinstall", "install", "postinstall", "prepare"])
-      if (typeof pkg.scripts?.[event] === "string")
-        events[event] = pkg.scripts[event];
-    if (
-      pkg.gypfile !== false &&
-      !events.preinstall &&
-      !events.install &&
-      (await exists(join(stage, path, "binding.gyp")))
-    )
-      events.install = "node-gyp rebuild";
-    if (Object.keys(events).length)
-      scripts.push({
-        path,
-        name: String(pkg.name ?? path),
-        version: String(entry.version ?? pkg.version),
-        resolved: entry.resolved,
-        integrity: entry.integrity,
-        events,
-      });
-  }
+  const { scripts } = await readNpmGraph(stage, lock.packages);
   const packageDir = join("node_modules", ...name.split("/")),
     file = join(stage, packageDir, "package.json");
   await noLinks(file);

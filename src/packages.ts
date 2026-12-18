@@ -3,6 +3,7 @@ import type { WindowsEffects } from "./windows-effects.ts";
 import type { Install } from "./types.ts";
 import type {
   InstallOptions,
+  NpmScriptReview,
   UpdateOptions,
   UseOptions,
 } from "./ops/context.ts";
@@ -68,6 +69,7 @@ export class Packages {
   constructor(
     readonly root: string,
     readonly effectsBackend?: WindowsEffects,
+    readonly reviewNpmScripts?: false | NpmScriptReview,
   ) {
     this.store = new Store(root, effectsBackend);
   }
@@ -190,8 +192,13 @@ export class Packages {
     return inspectScripts(this, spec);
   }
 
-  approveScripts(spec: string, path: string, binding: string): Promise<void> {
-    return approveScripts(this, spec, path, binding);
+  approveScripts(
+    spec: string,
+    path: string,
+    binding: string,
+    rebuild = false,
+  ): Promise<void> {
+    return approveScripts(this, spec, path, binding, rebuild);
   }
 
   revokeScripts(spec: string, path: string): Promise<void> {

@@ -44,6 +44,7 @@ import {
 import { saveNpmSnapshot } from "../scripts.ts";
 import { npmContext, resolveNpm, prepareNpm } from "../npm.ts";
 import { npmCompatibility } from "../npm-runtime.ts";
+import { runInstallScripts } from "./npm-scripts.ts";
 import { selectedNode } from "../windows.ts";
 import { ensureInstallReceipt } from "../receipt.ts";
 import { registerServices } from "../service.ts";
@@ -216,7 +217,6 @@ export async function installPackage(
           source: resolved.source,
           dir,
           bins: prepared.bins,
-          npmCompatibility: await npmCompatibility(stage, context.node),
           persist: [],
           verified: true,
           checksum: prepared.checksum,
@@ -226,12 +226,23 @@ export async function installPackage(
           enginesNode: prepared.enginesNode,
           scripts: prepared.scripts,
         };
-        await atomicJson(join(stage, ".piko-install.json"), installation);
         await noLinks(destination);
         if (await exists(destination))
           fail(
             "Untracked npm installation directory exists; inspect before retrying",
           );
+        await runInstallScripts(
+          ops,
+          context,
+          stage,
+          installation,
+          prepared.scripts,
+        );
+        installation.npmCompatibility = await npmCompatibility(
+          stage,
+          context.node,
+        );
+        await atomicJson(join(stage, ".piko-install.json"), installation);
         report({
           kind: "stage",
           label: "Commit installation",
@@ -244,10 +255,6 @@ export async function installPackage(
         state.installs[id] = installation;
         ensureInstallReceipt(state, installation).installedAt =
           new Date().toISOString();
-        if (prepared.scripts.length)
-          console.error(
-            `WARNING: ${prepared.scripts.length} package(s) have skipped lifecycle scripts. Review with piko scripts list npm:${parsed.name}@${resolved.version}. Script execution requires explicit content-bound approval and rebuild.`,
-          );
         return installation;
       } finally {
         if (!(await exists(ops.store.installPath)))

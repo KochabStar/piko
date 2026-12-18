@@ -13,6 +13,7 @@ import {
   decodeOperationState,
   operationPath,
   pendingOperations,
+  startedExecutions,
   withRecoveryOperation,
   type OperationJournal,
 } from "../journal.ts";
@@ -65,11 +66,7 @@ function assertNoArbitraryExecution(journal: OperationJournal): void {
     ...(journal.captured ? [decodeOperationState(journal.captured)] : []),
   ];
   if (
-    journal.phases.some(
-      (phase) =>
-        phase.status !== "pending" &&
-        /admin|bootstrap|script/i.test(phase.name),
-    ) ||
+    startedExecutions(journal).length > 0 ||
     states.some(
       (state) =>
         !same(state.admin ?? {}, before.admin ?? {}) ||
@@ -356,7 +353,20 @@ export async function discardFailedOperation(
       journal.moves.length === 0 &&
       journal.files.length === 0 &&
       journal.states.length === 1;
-    if (!inert)
+    // A dead owner can leave an approved npm build at an uncertain point.
+    // Explicit discard preserves its files and never repeats the hook.
+    const executions = startedExecutions(journal);
+    const interruptedNpmBuild =
+      (journal.kind === "install" || journal.kind === "update") &&
+      executions.length === 1 &&
+      executions[0]!.name === "npm/scripts" &&
+      journal.bindings.some(
+        (binding) =>
+          binding.kind === "install" &&
+          record(binding.source) &&
+          binding.source.type === "npm",
+      );
+    if (!inert && !interruptedNpmBuild)
       fail(
         "Only failed operations can be discarded; interrupted ones resume with piko recover",
       );

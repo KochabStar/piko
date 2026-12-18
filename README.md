@@ -46,6 +46,20 @@ piko help install                 # 某条命令的参数和示例
 
 支持精确版本、主／次版本、`latest` 和源声明的渠道。npm CLI 使用 `npm:<包名>`，安装前需先安装并选择受管理的 Node/npm，例如 `piko use npm:prettier@latest`。
 
+### 更新 npm CLI
+
+```powershell
+piko use npm:billion-context@latest  # 安装并跟随最新版
+piko update npm:billion-context      # 更新已选版本
+piko update --all --ignore-scripts   # 批量更新，跳过 npm 脚本及询问
+```
+
+`install`、`use …@latest` 和 `update`（含 `--all`）安装新版本时，Piko 会先禁用脚本并校验依赖。遇到 `preinstall`、`install`、`postinstall` 或隐式 `node-gyp rebuild`，交互终端会列出具体包和命令。只有一个包时输入 `y`，多个包时输入要批准的编号（如 `1,3`），直接回车跳过。确认后 Piko 在暂存目录完成构建，成功后才切换默认版本。单独使用 `install` 不切换默认版本。
+
+批准绑定到当前版本、依赖快照和包路径，不会自动授权依赖或下个版本。脚本使用当前用户权限，外部副作用无法自动撤销。CI、管道、`--json` 和安装或更新时的 `--yes` 都不会自动批准。只有 `prepare` 的 registry 包不会触发安装提示。
+
+如需事后处理，先用 `piko scripts list npm:<包名>@<精确版本>` 检查，再用 `piko scripts approve npm:<包名>@<精确版本> --rebuild` 一步批准并重建。手动批准包含该路径声明的 `prepare`，重建会运行当前版本所有已批准的脚本。指定依赖时加 `--package-path`，非交互合并审批和重建需提供 `--yes --binding <审核过的摘要>`。
+
 ## 网络和更新检查
 
 下载优先使用 Bun 的 `HTTPS_PROXY`、`HTTP_PROXY` 和 `NO_PROXY` 环境配置。未设置代理环境变量时，Piko 会读取当前用户已启用的 Windows 手动代理和例外列表。每次启动读取一次，不解析 PAC 脚本。关闭 Windows 手动代理后，Piko 不会使用残留的代理地址。

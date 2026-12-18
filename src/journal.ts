@@ -46,6 +46,14 @@ export type OperationOptions = {
   keepOnSuccess?: boolean;
   [key: string]: unknown;
 };
+
+export function startedExecutions(journal: OperationJournal): OperationPhase[] {
+  return journal.phases.filter(
+    (phase) =>
+      phase.status !== "pending" && /admin|bootstrap|script/i.test(phase.name),
+  );
+}
+
 type OperationContext = {
   root: string;
   journal: OperationJournal;
@@ -392,11 +400,17 @@ export async function runOperation<T>(
               desktop: initial.desktop,
               profiles: initial.profiles,
             });
-        const executionBoundary = journal.phases.some(
-          (phase) =>
-            phase.status !== "pending" &&
-            /admin|bootstrap|script/i.test(phase.name),
-        );
+        const executions = startedExecutions(journal);
+        const executionBoundary = executions.length > 0;
+        // A handled npm hook failure leaves only an unpublished stage. Once
+        // cleanup is verified below, retry requires a fresh explicit review.
+        // Never resume a script or assume that its external effects were undone.
+        const failedNpmStage =
+          kind === "install" &&
+          executions.length === 1 &&
+          executions[0]!.name === "npm/scripts" &&
+          executions[0]!.status === "failed" &&
+          journal.moves.length === 0;
         const trackedPathsGone = (
           await Promise.all(
             journal.files.map((file) => exists(join(store.root, file))),
@@ -417,10 +431,9 @@ export async function runOperation<T>(
             join(store.root, "operations", "receipt-restore.json"),
           ));
         // A failed preflight/download may have registered a stage path before
-        // creating it. It is directly retryable when no managed path moved,
-        // no state/effect ownership changed, and no irreversible phase began.
+        // creating it. Check managed paths and state before closing the attempt.
         if (
-          !executionBoundary &&
+          (!executionBoundary || failedNpmStage) &&
           trackedPathsGone &&
           movesUntouched &&
           !effectJournalPending &&

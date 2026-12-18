@@ -31,7 +31,8 @@ import {
   importPlanSummary,
   installResultsSummary,
 } from "./display.ts";
-import { detectTrueColor } from "./terminal-style.ts";
+import { detectTrueColor, plainText } from "./terminal-style.ts";
+import { reviewNpmScripts } from "./npm-review.ts";
 import { VERSION } from "./version.ts";
 import { createInterface } from "node:readline/promises";
 import { resolveCommand, commandNames } from "./commands.ts";
@@ -103,7 +104,8 @@ Commands:
 Options: --help, --version, --json, --verbose, --yes, --dry-run
 Install: --offline, --with-deps, --with-service; update: --with-service, --approve-admin
 Progress/color: --progress auto|always|never; --color auto|always|never
-PIKO_HOME overrides the user installation root. Install/update never run lifecycle scripts.
+PIKO_HOME overrides the user installation root. npm install scripts need explicit approval.
+Use --ignore-scripts to skip npm script review during install, use or update.
 See README for detailed options and confirmation requirements.
 `;
 const commandHelp: Record<string, string> = {
@@ -112,15 +114,19 @@ const commandHelp: Record<string, string> = {
   piko install <spec>... (up to 16 packages; failures do not stop the rest)
   piko install <spec> --with-deps --dry-run
   piko install <spec> --with-deps --yes --binding <hash>
+  piko install npm:<package>[@version] [--ignore-scripts]
 
 Install a version without selecting it. Alias: piko i.
 HTTP indexes are reused for 24 hours, then refreshed. --offline uses only cached indexes, manifests and verified artifacts; missing cache entries fail without network access, including --distribution and --with-deps.
 --with-service explicitly approves declared Windows services and requires a manually opened Administrator terminal. Piko never opens UAC automatically. npm: packages remain supported.
+New npm installs offer interactive script review. Enter skips, --ignore-scripts skips without asking, and --yes never grants script approval.
 `,
   use: `Usage: piko use <package>[@version] [--no-commands] [--distribution <vendor>]
        piko use <package>@latest
+       piko use npm:<package>@latest [--ignore-scripts]
 
 Select an installed version; @latest installs the missing latest version first.
+Approve npm install scripts during installation to build before switching. --ignore-scripts skips review.
 `,
   unuse: `Usage: piko unuse <package>
 
@@ -152,11 +158,13 @@ Check remote candidates without installing or changing selected versions.
 Show declared/receipted Windows service status for a service package, without elevation or a writer lock. Otherwise retain outdated behavior: current requests, candidates, and blocked updates.
 `,
   update: `Usage:
-  piko update <package> [--dry-run | --approve-admin] [--with-service]
-  piko update * [--dry-run | --approve-admin] [--with-service]
+  piko update <package> [--dry-run | --approve-admin] [--with-service] [--ignore-scripts]
+  piko update * [--dry-run | --approve-admin] [--with-service] [--ignore-scripts]
+  piko update --all [--dry-run | --approve-admin] [--with-service] [--ignore-scripts]
   piko update [piko] [--dry-run | --yes]
 
 Update selected software while retaining each saved version request. --with-service explicitly approves declared service registration/migration in a manually elevated Administrator terminal. Existing nonstandard system integrations retain --approve-admin previews and approval. Piko never opens UAC automatically. Use piko update piko to update Piko itself.
+Review new npm install scripts before switching versions. Enter or --ignore-scripts skips them. Non-interactive updates never run npm lifecycle scripts.
 `,
   cleanup: `Usage:
   piko cleanup * [--keep N] [--dry-run | --yes]
@@ -269,11 +277,13 @@ Inspect or repair managed installation layout and orphan state.
 `,
   scripts: `Usage:
   piko scripts list <npm:package>@<exact-version>
-  piko scripts approve <spec> [--package-path node_modules/name] [--binding <hash>] [--yes]
+  piko scripts approve <spec> [--package-path node_modules/name] [--rebuild] [--binding <hash>] [--yes]
   piko scripts revoke <spec> [--package-path node_modules/name]
   piko scripts rebuild <spec>
 
 npm lifecycle scripts are disabled unless their exact content is explicitly approved.
+Interactive installs offer preinstall, install and postinstall. Registry prepare is listed for manual approval only.
+Use approve --rebuild to approve the selected path and run all approved scripts in one step. With --yes, supply the binding from scripts list.
 `,
   self: `Usage:
   piko self update [latest] [--dry-run | --yes]
@@ -288,7 +298,8 @@ Install this Piko executable for the current user; --path adds its shims to user
 `,
   recover: `Usage: piko recover [--continue | --rollback | --discard] [--dry-run] [--force] [--json]
 
-Resume interrupted operations by default (--continue), or restore their recorded snapshots with --rollback. An operation that failed inside approved execution (admin/bootstrap/scripts) blocks both modes; --discard explicitly abandons such a failed operation, keeping committed state, the current default version and receipt history, so unrelated packages keep working and the package flow can be retried with a fresh explicit command. Install, update and uninstall automatically attempt safe recovery of dead-owner journals before starting: inert ones (zero side effects) are discarded and resumable ones finish, so a killed run does not block the next; only admin-phase failures require the explicit commands above. --dry-run only inspects pending operations. --force only reclaims a stale mutation lock; it never bypasses ownership or snapshot bindings and cannot be combined with --dry-run.
+Resume interrupted operations by default (--continue), or restore their recorded snapshots with --rollback. Approved execution (admin/bootstrap/scripts) blocks automatic replay. After inspection, use --discard to abandon a failed operation or an interrupted npm script build. This keeps committed state, the current default and receipt history. It cannot undo external effects. Retry with a fresh explicit command.
+Install, update and uninstall attempt safe recovery of dead-owner journals before starting. --dry-run only inspects pending operations. --force only reclaims a stale mutation lock and cannot be combined with --dry-run.
 `,
   doctor: `Usage: piko doctor [--json]
 
@@ -386,6 +397,8 @@ async function main(): Promise<number> {
       path: { type: "boolean" },
       "skip-checksum": { type: "boolean" },
       "no-commands": { type: "boolean" },
+      "ignore-scripts": { type: "boolean" },
+      rebuild: { type: "boolean" },
       "with-deps": { type: "boolean" },
       offline: { type: "boolean" },
       "with-service": { type: "boolean" },
@@ -460,6 +473,18 @@ async function main(): Promise<number> {
   if (values["with-service"] && !["install", "update"].includes(command))
     fail("--with-service is supported only by install and package update");
   if (
+    values["ignore-scripts"] &&
+    !["install", "use", "update"].includes(command)
+  )
+    fail(
+      "--ignore-scripts is supported only by install, use and package update",
+    );
+  if (
+    values.rebuild &&
+    (command !== "scripts" || args[1] !== "approve" || values["dry-run"])
+  )
+    fail("--rebuild requires scripts approve without --dry-run");
+  if (
     (values.continue || values.rollback || values.discard) &&
     command !== "recover"
   )
@@ -483,6 +508,7 @@ async function main(): Promise<number> {
     );
   const commandOptions: Record<string, readonly string[]> = {
     install: [
+      "ignore-scripts",
       "skip-checksum",
       "distribution",
       "with-deps",
@@ -493,6 +519,7 @@ async function main(): Promise<number> {
       "dry-run",
     ],
     update: [
+      "ignore-scripts",
       "all",
       "dry-run",
       "approve-admin",
@@ -579,12 +606,12 @@ async function main(): Promise<number> {
           : "No managed services.",
       );
   };
+  const tty =
+    !!process.stderr.isTTY &&
+    !!process.stdout.isTTY &&
+    process.env.TERM !== "dumb" &&
+    !process.env.CI;
   const task = async <T>(fn: () => Promise<T>): Promise<T> => {
-    const tty =
-      !!process.stderr.isTTY &&
-      !!process.stdout.isTTY &&
-      process.env.TERM !== "dumb" &&
-      !process.env.CI;
     const enabled =
       pretty &&
       !values["no-progress"] &&
@@ -642,7 +669,22 @@ async function main(): Promise<number> {
   };
   // Package install/archive code is unnecessary for hot shim dispatch and --version.
   const { Packages } = await import("./packages.ts");
-  const packages = new Packages(root);
+  const canReviewScripts =
+    ["install", "use", "update"].includes(command) &&
+    pretty &&
+    tty &&
+    process.stdin.isTTY &&
+    !values.yes &&
+    !values["dry-run"];
+  const packages = new Packages(
+    root,
+    undefined,
+    values["ignore-scripts"]
+      ? false
+      : canReviewScripts
+        ? reviewNpmScripts
+        : undefined,
+  );
   const required = (index: number) =>
     args[index] ?? fail(`Missing argument; run piko --help`);
   const updatePiko = async () => {
@@ -1307,6 +1349,10 @@ async function main(): Promise<number> {
         );
       if (specs.length === 1) {
         const i = await installOne(specs[0]!);
+        const exact =
+          i.kind === "npm"
+            ? `npm:${i.name}@${i.version}`
+            : `${i.source.alias}/${i.name}@${i.version}`;
         show(
           values.json
             ? JSON.stringify(
@@ -1326,7 +1372,7 @@ async function main(): Promise<number> {
                 null,
                 2,
               )
-            : `Installed ${i.source.alias}/${i.name}@${i.version}\nDefault unchanged. Next: ${i.admin?.required ? `piko system ${i.source.alias}/${i.name}@${i.version} --approve-admin (Administrator terminal), then piko use ${i.source.alias}/${i.name}@${i.version}` : `piko use ${i.source.alias}/${i.name}@${i.version}`}`,
+            : `Installed ${exact}\nDefault unchanged. Next: ${i.admin?.required ? `piko system ${exact} --approve-admin (Administrator terminal), then ` : ""}piko use ${exact}`,
         );
         break;
       }
@@ -1529,6 +1575,12 @@ async function main(): Promise<number> {
       if (args.length > 2) fail("Use update <package>|* or update --all");
       if ((values.all || allPackages) && values.distribution)
         fail("--distribution requires one package, not update --all or *");
+      if (
+        values["ignore-scripts"] &&
+        !values.all &&
+        (!args[1] || args[1] === "piko")
+      )
+        fail("--ignore-scripts applies only to package updates");
       if (
         (!args[1] || args[1] === "piko") &&
         !values.all &&
@@ -1907,7 +1959,7 @@ async function main(): Promise<number> {
         );
       if (rows.some((row) => row.status === "blocked")) {
         console.error(
-          "Hint: an operation that failed inside approved execution can be abandoned with piko recover --discard; committed state, the current default version and receipt history are preserved.",
+          "After inspection, use piko recover --discard for failed operations or interrupted npm script builds. Committed state, defaults and receipt history are preserved.",
         );
         return 1;
       }
@@ -1942,6 +1994,10 @@ async function main(): Promise<number> {
           );
         }
       } else if (action === "approve") {
+        if (values.rebuild && values.yes && !values.binding)
+          fail(
+            "scripts approve --rebuild --yes requires --binding from scripts list",
+          );
         const plan = await packages.inspectScripts(spec),
           path =
             values["package-path"] ?? "node_modules/" + parseSpec(spec).name;
@@ -1950,14 +2006,21 @@ async function main(): Promise<number> {
           fail("No lifecycle script at this exact package path");
         if (values.binding && values.binding !== script.binding)
           fail("Approval binding changed; inspect scripts again");
-        const approval = { warning: plan.warning, ...script };
-        show(
-          values.json
-            ? JSON.stringify(approval, null, 2)
-            : planSummary(approval),
-        );
+        const approval = {
+          warning: plan.warning,
+          ...script,
+          ...(values.rebuild
+            ? {
+                rebuild: plan.scripts
+                  .filter((s) => s.approved || s.path === path)
+                  .map((s) => s.path),
+              }
+            : {}),
+        };
+        if (!values.json)
+          show(planSummary(approval).split("\n").map(plainText).join("\n"));
         if (!values.yes) {
-          if (!process.stdin.isTTY || !process.stdout.isTTY)
+          if (values.json || !process.stdin.isTTY || !process.stdout.isTTY)
             fail(
               "Script approval requires explicit --yes in non-interactive mode",
             );
@@ -1968,7 +2031,9 @@ async function main(): Promise<number> {
           try {
             if (
               (await prompt.question(
-                "Allow this exact package content to execute with your user permissions? Type APPROVE: ",
+                values.rebuild
+                  ? "Approve this exact content and run all approved scripts now? Type APPROVE: "
+                  : "Allow this exact package content to execute with your user permissions? Type APPROVE: ",
               )) !== "APPROVE"
             )
               fail("Script approval cancelled");
@@ -1976,10 +2041,26 @@ async function main(): Promise<number> {
             prompt.close();
           }
         }
-        await packages.approveScripts(spec, path, script.binding);
-        console.log(
-          "Content-bound approval recorded; no scripts executed. Run scripts rebuild explicitly.",
+        await packages.approveScripts(
+          spec,
+          path,
+          script.binding,
+          values.rebuild,
         );
+        if (values.json)
+          console.log(
+            JSON.stringify(
+              { ...approval, approved: true, installOnly: undefined },
+              null,
+              2,
+            ),
+          );
+        else
+          console.log(
+            values.rebuild
+              ? "Approval recorded and approved scripts rebuilt. Defaults unchanged."
+              : `Approval recorded. To run approved scripts, use piko scripts rebuild ${spec}`,
+          );
       } else if (action === "revoke") {
         await packages.revokeScripts(
           spec,
@@ -2032,7 +2113,7 @@ async function main(): Promise<number> {
           system: s.admin ?? {},
         },
         limits: [
-          "npm install/update scripts disabled; rebuild requires content-bound approval and npm 11.20.0",
+          "npm scripts require content-bound approval and npm >=11.20.0 with verified script policy",
           "Approved scripts are not sandboxed; external effects cannot be rolled back",
           "A writer lock whose owner exited is reclaimed automatically; a live owner is never preempted",
           "Self-update requires an explicitly trusted checksum; executables are unsigned",

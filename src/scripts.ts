@@ -20,8 +20,79 @@ import {
   relativeFile,
   sha256,
 } from "./util.ts";
-import type { Install, ScriptApproval } from "./types.ts";
-import type { npmContext } from "./npm.ts";
+import type { Install } from "./types.ts";
+import type { NpmContext } from "./npm.ts";
+
+export type NpmScript = NonNullable<Install["scripts"]>[number] & {
+  resolved: string;
+  integrity: string;
+};
+
+const installHooks = ["preinstall", "install", "postinstall"];
+
+// Registry installs run these hooks, including npm's implicit native build.
+// Keep prepare in the inventory for explicit approval, even when a publisher
+// omitted its development tools from the distributed tarball.
+function installEvents(events: Record<string, string>) {
+  return Object.fromEntries(
+    Object.entries(events).filter(
+      ([event, command]) => installHooks.includes(event) && command.trim(),
+    ),
+  );
+}
+
+export async function readNpmGraph(
+  root: string,
+  packages: Record<string, unknown>,
+) {
+  const graph: { path: string; resolved: string; integrity: string }[] = [];
+  const scripts: NpmScript[] = [];
+  for (const [path, entry] of Object.entries(packages)) {
+    if (!path) continue;
+    relativeFile(path);
+    if (
+      !record(entry) ||
+      entry.link ||
+      typeof entry.resolved !== "string" ||
+      typeof entry.integrity !== "string" ||
+      !/^sha(256|384|512)-/.test(entry.integrity)
+    )
+      fail("Unverifiable npm graph");
+    networkUrl(entry.resolved);
+    const file = join(root, path, "package.json");
+    await noLinks(file);
+    if (!(await exists(file))) {
+      if (entry.optional === true) continue;
+      fail("Missing required npm package");
+    }
+    const pkg = await json(file);
+    const source = {
+      path,
+      resolved: entry.resolved,
+      integrity: entry.integrity,
+    };
+    graph.push(source);
+    const events: Record<string, string> = {};
+    for (const event of [...installHooks, "prepare"])
+      if (typeof pkg.scripts?.[event] === "string")
+        events[event] = pkg.scripts[event];
+    if (
+      pkg.gypfile !== false &&
+      !events.preinstall &&
+      !events.install &&
+      (await exists(join(root, path, "binding.gyp")))
+    )
+      events.install = "node-gyp rebuild";
+    if (Object.keys(events).length)
+      scripts.push({
+        ...source,
+        name: String(pkg.name ?? path),
+        version: String(pkg.version ?? entry.version),
+        events,
+      });
+  }
+  return { graph, scripts };
+}
 
 // A directory digest includes names, file bytes and empty directories, not mtimes.
 // The root receipt is Piko metadata, never package input. No links or special files.
@@ -93,7 +164,44 @@ export async function saveNpmSnapshot(
     fail("npm snapshot content changed; inspect cache before retrying");
   return hash;
 }
-export async function scriptPlan(root: string, install: Install) {
+function scriptBinding(
+  install: Install,
+  script: NpmScript,
+  events = script.events,
+): string {
+  return sha256(
+    JSON.stringify([
+      install.id,
+      install.source.identity,
+      install.npmBuild!.inputHash,
+      script.path,
+      script.resolved,
+      script.integrity,
+      events,
+    ]),
+  );
+}
+
+export function installScriptChoices(install: Install, scripts: NpmScript[]) {
+  const choices = scripts.flatMap((script) => {
+    const events = installEvents(script.events);
+    if (!Object.keys(events).length) return [];
+    return [
+      { ...script, events, binding: scriptBinding(install, script, events) },
+    ];
+  });
+  const top = choices.findIndex(
+    (s) => s.path === "node_modules/" + install.name,
+  );
+  if (top > 0) choices.unshift(...choices.splice(top, 1));
+  return choices;
+}
+
+export async function scriptPlan(
+  root: string,
+  install: Install,
+  directory = join(root, install.dir),
+) {
   if (install.kind !== "npm" || !install.npmBuild)
     fail(
       "This installation has no verified npm snapshot; uninstall and reinstall it before approving scripts",
@@ -101,10 +209,7 @@ export async function scriptPlan(root: string, install: Install) {
   const snapshot = npmSnapshotPath(root, install.npmBuild.inputHash);
   if ((await npmTreeHash(snapshot)) !== install.npmBuild.inputHash)
     fail("npm snapshot content changed; approval refused");
-  if (
-    (await npmTreeHash(join(root, install.dir))) !==
-    install.npmBuild.currentHash
-  )
+  if ((await npmTreeHash(directory)) !== install.npmBuild.currentHash)
     fail(
       "Installed npm content changed; reinstall before approving or rebuilding",
     );
@@ -114,95 +219,55 @@ export async function scriptPlan(root: string, install: Install) {
     !record(lock.packages)
   )
     fail("npm lock contents differ from verified installation");
-  const graph: { path: string; resolved: string; integrity: string }[] = [];
-  const scripts: {
-    path: string;
-    name: string;
-    version: string;
-    resolved: string;
-    integrity: string;
-    events: Record<string, string>;
-    binding: string;
-    approved: boolean;
-  }[] = [];
-  for (const [path, entry] of Object.entries(lock.packages)) {
-    if (!path) continue;
-    relativeFile(path);
-    if (
-      !record(entry) ||
-      entry.link ||
-      typeof entry.resolved !== "string" ||
-      typeof entry.integrity !== "string" ||
-      !/^sha(256|384|512)-/.test(entry.integrity)
-    )
-      fail("Unverifiable npm graph");
-    networkUrl(entry.resolved);
-    const file = join(snapshot, path, "package.json");
-    if (!(await exists(file))) {
-      if (entry.optional === true) continue;
-      fail("Missing required npm package");
-    }
-    const pkg = await json(file);
-    graph.push({ path, resolved: entry.resolved, integrity: entry.integrity });
-    const events: Record<string, string> = {};
-    for (const event of ["preinstall", "install", "postinstall", "prepare"])
-      if (typeof pkg.scripts?.[event] === "string")
-        events[event] = pkg.scripts[event];
-    if (
-      pkg.gypfile !== false &&
-      !events.preinstall &&
-      !events.install &&
-      (await exists(join(snapshot, path, "binding.gyp")))
-    )
-      events.install = "node-gyp rebuild";
-    if (!Object.keys(events).length) continue;
-    // npm rebuild does not run prepare for registry packages. Do not pretend it does.
-    const binding = sha256(
-      JSON.stringify([
-        install.id,
-        install.source.identity,
-        install.npmBuild.inputHash,
-        path,
-        entry.resolved,
-        entry.integrity,
-        events,
-      ]),
-    );
-    scripts.push({
-      path,
-      name: String(pkg.name),
-      version: String(pkg.version),
-      resolved: entry.resolved,
-      integrity: entry.integrity,
-      events,
+  const inventory = await readNpmGraph(snapshot, lock.packages);
+  const scripts = inventory.scripts.map((script) => {
+    const binding = scriptBinding(install, script);
+    const approved = install.npmBuild!.approvals[script.path]?.binding;
+    // A normal install can approve only its install hooks. A later manual
+    // rebuild must not turn that approval into permission to run prepare.
+    const installOnly =
+      !!approved &&
+      approved !== binding &&
+      approved === scriptBinding(install, script, installEvents(script.events));
+    return {
+      ...script,
       binding,
-      approved: install.npmBuild.approvals[path]?.binding === binding,
-    });
-  }
+      approved: approved === binding || installOnly,
+      ...(installOnly ? { installOnly: true } : {}),
+    };
+  });
   return {
     install: install.id,
     inputHash: install.npmBuild.inputHash,
     warning:
       "Approved scripts run with your user permissions, not in a sandbox. Approval does not automatically allow dependency lifecycle scripts.",
     scripts,
-    graph,
+    graph: inventory.graph,
   };
 }
 export async function rebuildNpm(
-  context: Awaited<ReturnType<typeof npmContext>>,
+  context: NpmContext,
   stage: string,
   control: string,
   plan: Awaited<ReturnType<typeof scriptPlan>>,
-  approvals: Record<string, ScriptApproval>,
+  install: Install,
 ): Promise<void> {
-  await (await import("./npm-policy.ts")).verifyNpmPolicy(context, control);
-  const approved = plan.scripts.filter(
-    (s) => approvals[s.path]?.binding === s.binding,
-  );
+  const approved = plan.scripts.filter((s) => s.approved);
   if (!approved.length)
     fail(
       "No content-bound script approvals; inspect and approve a specific package first",
     );
+  for (const script of approved) {
+    const events = script.installOnly
+      ? installEvents(script.events)
+      : script.events;
+    if (
+      !Object.keys(events).length ||
+      install.npmBuild?.approvals[script.path]?.binding !==
+        scriptBinding(install, script, events)
+    )
+      fail("Script approval contents changed; review the exact package again");
+  }
   const policy: Record<string, boolean> = {};
   for (const item of plan.graph) {
     const allowed = approved.some((s) => s.path === item.path);
@@ -219,6 +284,7 @@ export async function rebuildNpm(
 
   if (await exists(join(stage, ".npmrc")))
     fail("Unexpected project npm configuration");
+  await (await import("./npm-policy.ts")).verifyNpmPolicy(context, control);
   const packageFile = join(stage, "package.json"),
     original = await readFile(packageFile),
     pkg = JSON.parse(original.toString("utf8"));
@@ -285,7 +351,9 @@ export async function rebuildNpm(
     ],
     { cwd: stage, env: context.env },
   );
-  for (const item of approved.filter((s) => s.events.prepare)) {
+  for (const item of approved.filter(
+    (s) => !s.installOnly && s.events.prepare,
+  )) {
     const directory = join(stage, item.path);
     await capture(
       context.node,

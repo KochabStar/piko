@@ -18,6 +18,7 @@ import { packageKey, installId, validateState } from "../src/store.ts";
 import { makeSource, parseSpec } from "../src/catalog.ts";
 import { Packages } from "../src/packages.ts";
 import { npmContext } from "../src/npm.ts";
+import { pendingOperations } from "../src/journal.ts";
 import { checkNpmEngines, checkNpmRuntime } from "../src/npm-runtime.ts";
 import { verifyNpmPolicy } from "../src/npm-policy.ts";
 import {
@@ -85,8 +86,63 @@ const server = Bun.serve({
 });
 const registry = `http://127.0.0.1:${server.port}/`;
 
-beforeAll(async () => {
-  const key = packageKey(nodeSource, "node"),
+async function publishScriptCli(
+  name: string,
+  version: string,
+  scripts: Record<string, string>,
+  dependency = false,
+) {
+  const pkg = {
+    name,
+    version,
+    bin: { [name]: "./dist/index.js" },
+    scripts,
+    ...(dependency ? { dependencies: { "piko-fixture-dep": "1.0.0" } } : {}),
+  };
+  const bytes = await new Bun.Archive(
+    {
+      "package/package.json": JSON.stringify(pkg),
+      "package/dist/index.js": `#!/usr/bin/env node\nconsole.log("${version}")\n`,
+    },
+    { compress: "gzip" },
+  ).bytes();
+  const path = `${name}/-/${name}-${version}.tgz`;
+  archives[path] = bytes;
+  metadata[name] ??= { name, versions: {} };
+  metadata[name]["dist-tags"] = { latest: version };
+  metadata[name].versions[version] = {
+    ...pkg,
+    dist: {
+      tarball: registry + path,
+      integrity:
+        "sha512-" + createHash("sha512").update(bytes).digest("base64"),
+    },
+  };
+}
+
+async function runCli(...args: string[]) {
+  const child = Bun.spawn(
+    [process.execPath, join(import.meta.dir, "../src/cli.ts"), ...args],
+    {
+      env: { ...process.env, PIKO_HOME: root, CI: "1" },
+      cwd: root,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const [out, err, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  if (code) throw new Error(`${args.join(" ")} failed (${code}): ${err}`);
+  return { out, err };
+}
+
+async function seedManagedNode(manager: Packages, source = nodeSource) {
+  const { root } = manager;
+  const key = packageKey(source, "node"),
     version = "26.12.1",
     id = installId(key, version),
     dir = join("apps", key, version);
@@ -103,7 +159,7 @@ beforeAll(async () => {
     name: "node",
     version,
     request: version,
-    source: nodeSource,
+    source,
     dir,
     bins: { node: { path: "node.exe", kind: "native" } },
     persist: [],
@@ -117,6 +173,10 @@ beforeAll(async () => {
     s.defaults[key] = { id, request: version };
     s.commands.node = key;
   });
+}
+
+beforeAll(async () => {
+  await seedManagedNode(manager);
   for (const version of ["1.0.0", "1.1.0", "2.0.0", "2.1.0"]) {
     const name = "@piko-fixture/cli";
     const pkg = {
@@ -991,4 +1051,281 @@ test("npm P1 preview and portable inventory restore retain registry provenance a
     if (old === undefined) delete process.env.PIKO_NPM_REGISTRY;
     else process.env.PIKO_NPM_REGISTRY = old;
   }
+}, 60000);
+
+test("a prebuilt registry CLI with only prepare selects and updates without a rebuild warning", async () => {
+  const name = "piko-fixture-prebuilt",
+    spec = "npm:" + name;
+  const hooks = { prepare: "node scripts/not-in-tarball.js" };
+  await publishScriptCli(name, "1.0.0", hooks);
+  const used = await runCli("use", spec + "@latest");
+  expect(used.out).toContain("Default and current updated");
+  expect(used.err).not.toMatch(/skipped|scripts list|rebuild/i);
+  const first = await manager.inspectScripts(spec + "@1.0.0");
+  expect(first.scripts[0]).toMatchObject({ events: hooks, approved: false });
+  await publishScriptCli(name, "1.1.0", hooks);
+  const updated = await runCli("update", spec);
+  expect(updated.out).toContain("1.1.0");
+  expect(updated.err).not.toMatch(/skipped|scripts list|rebuild/i);
+  const state = await manager.store.read();
+  const selected =
+    state.installs[state.defaults[state.installs[first.install]!.key]!.id]!;
+  expect(selected.npmBuild?.lastRun).toBeUndefined();
+  expect(
+    await capture(node!, [join(root, selected.dir, selected.bins[name]!.path)]),
+  ).toBe("1.1.0");
+  await publishScriptCli(name, "1.2.0", hooks);
+  const interactive = new Packages(root, undefined, async () => {
+    throw new Error("prepare alone must not request install script approval");
+  });
+  expect((await interactive.update(spec)).version).toBe("1.2.0");
+}, 60000);
+
+test("interactive use and update bind selected install hooks before switching, never implicitly running prepare or dependencies", async () => {
+  const name = "piko-fixture-inline",
+    spec = "npm:" + name;
+  const hooks = {
+    postinstall: `node -e "require('fs').writeFileSync('built.txt', 'ok')"`,
+    prepare: "node scripts/not-in-tarball.js",
+  };
+  const reviewed: string[] = [],
+    bindings: string[] = [];
+  const interactive = new Packages(root, undefined, async (exact, choices) => {
+    reviewed.push(exact);
+    expect(choices).toHaveLength(2);
+    const top = choices[0]!;
+    expect(top.path).toBe("node_modules/" + name);
+    expect(top.events).toEqual({ postinstall: hooks.postinstall });
+    bindings.push(top.binding);
+    return [top.binding];
+  });
+  await publishScriptCli(name, "1.0.0", hooks, true);
+  await interactive.use(spec + "@latest", { installLatest: true });
+  const first = await interactive.inspectScripts(spec + "@1.0.0");
+  const top = first.scripts.find((s) => s.name === name)!;
+  expect(top).toMatchObject({ approved: true, installOnly: true });
+  expect(top.binding).not.toBe(bindings[0]);
+  const initial = await manager.store.read();
+  const install = initial.installs[first.install]!;
+  expect(initial.defaults[install.key]).toMatchObject({
+    id: install.id,
+    request: "latest",
+  });
+  expect(install.npmBuild!.lastRun!.paths).toEqual([top.path]);
+  expect(install.npmBuild!.currentHash).toBe(
+    await npmTreeHash(join(root, install.dir)),
+  );
+  expect(await exists(join(root, install.dir, top.path, "built.txt"))).toBe(
+    true,
+  );
+  expect(
+    await exists(
+      join(
+        root,
+        install.dir,
+        "node_modules/piko-fixture-dep/DEPENDENCY_SHOULD_NOT_EXIST",
+      ),
+    ),
+  ).toBe(false);
+  await interactive.rebuildScripts(spec + "@1.0.0");
+  await interactive.use(spec + "@latest", { installLatest: true });
+  expect(reviewed).toEqual([spec + "@1.0.0"]);
+
+  await publishScriptCli(name, "1.1.0", hooks, true);
+  const stale = new Packages(root, undefined, async () => [bindings[0]!]);
+  await expect(stale.update(spec)).rejects.toThrow("approval contents changed");
+  expect((await manager.store.read()).defaults[install.key]?.id).toBe(
+    install.id,
+  );
+  const next = await interactive.update(spec);
+  expect(next.version).toBe("1.1.0");
+  expect(reviewed).toEqual([spec + "@1.0.0", spec + "@1.1.0"]);
+  expect(bindings[1]).not.toBe(bindings[0]);
+  expect(await exists(join(root, next.dir, top.path, "built.txt"))).toBe(true);
+  expect((await manager.store.read()).defaults[next.key]?.id).toBe(next.id);
+  await publishScriptCli(
+    name,
+    "1.2.0",
+    { postinstall: 'node -e "process.exit(23)"' },
+    true,
+  );
+  const failing = new Packages(root, undefined, async (_, choices) =>
+    choices.filter((s) => s.name === name).map((s) => s.binding),
+  );
+  await expect(failing.update(spec)).rejects.toThrow("23");
+  const after = await manager.store.read();
+  expect(after.defaults[next.key]?.id).toBe(next.id);
+  expect(after.commands[name]).toBe(next.key);
+  expect(await exists(join(root, next.dir, top.path, "built.txt"))).toBe(true);
+  expect(
+    Object.values(after.installs).some(
+      (i) => i.name === name && i.version === "1.2.0",
+    ),
+  ).toBe(false);
+  expect(await pendingOperations(root)).toHaveLength(0);
+}, 60000);
+
+test("batch update reviews a new npm graph once, builds selected dependencies and skips prepare-only releases", async () => {
+  const reviewed: string[] = [];
+  const batch = new Packages(
+    join(root, "batch"),
+    undefined,
+    async (spec, choices) => {
+      reviewed.push(spec);
+      return choices.map((s) => s.binding);
+    },
+  );
+  metadata["index.json"] = { schemaVersion: 1, packages: {} };
+  await batch.addSource("fixture", registry);
+  await seedManagedNode(batch, makeSource("fixture", registry));
+  const name = "piko-fixture-batch",
+    spec = "npm:" + name;
+  const ready = "piko-fixture-ready";
+  for (const pkg of [name, ready]) {
+    await publishScriptCli(pkg, "1.0.0", {});
+    await batch.use("npm:" + pkg + "@latest", { installLatest: true });
+  }
+  await publishScriptCli(
+    name,
+    "1.1.0",
+    {
+      preinstall: `node -e "require('fs').writeFileSync('built.txt','ok')"`,
+    },
+    true,
+  );
+  await publishScriptCli(ready, "1.1.0", { prepare: "node missing.js" });
+  await batch.updateAll(true);
+  expect(reviewed).toEqual([]);
+  const result = await batch.updateAll();
+  expect(result.filter((row) => row.status === "failed")).toEqual([]);
+  expect(result.filter((row) => row.status === "updated")).toHaveLength(2);
+  expect(reviewed).toEqual([spec + "@1.1.0"]);
+  const state = await batch.store.read();
+  const install = state.installs[state.defaults[state.commands[name]!]!.id]!;
+  expect(install.npmBuild?.lastRun?.paths).toHaveLength(2);
+  expect(
+    await exists(
+      join(batch.root, install.dir, "node_modules", name, "built.txt"),
+    ),
+  ).toBe(true);
+  expect(
+    await exists(
+      join(
+        batch.root,
+        install.dir,
+        "node_modules/piko-fixture-dep/DEPENDENCY_SHOULD_NOT_EXIST",
+      ),
+    ),
+  ).toBe(true);
+  await batch.updateAll();
+  expect(reviewed).toHaveLength(1);
+}, 60000);
+
+test("declining, --yes and --ignore-scripts never approve npm scripts", async () => {
+  const name = "piko-fixture-skip",
+    spec = "npm:" + name;
+  const hooks = { install: 'node -e "process.exit(42)"' };
+  await publishScriptCli(name, "1.0.0", hooks);
+  const interactive = new Packages(root, undefined, async () => []);
+  const skipped = await interactive.install(spec + "@latest");
+  expect(skipped.npmBuild?.approvals).toEqual({});
+  await publishScriptCli(name, "1.1.0", hooks);
+  const unattended = await runCli(
+    "install",
+    spec + "@latest",
+    "--yes",
+    "--json",
+  );
+  expect(JSON.parse(unattended.out).version).toBe("1.1.0");
+  expect(unattended.err).toContain("piko scripts list " + spec + "@1.1.0");
+  await publishScriptCli(name, "1.2.0", hooks);
+  const ignored = await runCli("use", spec + "@latest", "--ignore-scripts");
+  expect(ignored.err).not.toMatch(/scripts list|skipped/i);
+  for (const i of Object.values((await manager.store.read()).installs).filter(
+    (i) => i.name === name,
+  )) {
+    expect(i.npmBuild?.lastRun).toBeUndefined();
+    expect(i.npmBuild?.approvals).toEqual({});
+  }
+}, 60000);
+
+test("failed use @latest does not publish the staged build or block a fresh explicit retry", async () => {
+  const name = "piko-fixture-retry",
+    spec = "npm:" + name + "@latest";
+  await publishScriptCli(name, "1.0.0", {
+    postinstall: 'node -e "process.exit(42)"',
+  });
+  const interactive = new Packages(root, undefined, async (_, choices) => [
+    choices[0]!.binding,
+  ]);
+  const before = await manager.store.read();
+  await expect(interactive.use(spec, { installLatest: true })).rejects.toThrow(
+    "42",
+  );
+  expect(await manager.store.read()).toEqual(before);
+  expect(await pendingOperations(root)).toHaveLength(0);
+  const retry = new Packages(root, undefined, false);
+  await retry.use(spec, { installLatest: true });
+  expect((await manager.store.read()).commands[name]).toBeDefined();
+}, 60000);
+
+test("deferred approve --rebuild checks the binding and publishes the approval only with a successful rebuild", async () => {
+  const name = "piko-fixture-later",
+    spec = "npm:" + name + "@1.0.0";
+  const hooks = {
+    postinstall: `node -e "require('fs').writeFileSync('built.txt','done')"`,
+  };
+  await publishScriptCli(name, "1.0.0", hooks, true);
+  const installed = await runCli("install", spec, "--ignore-scripts");
+  expect(installed.out).toContain("piko use " + spec);
+  const plan = await manager.inspectScripts(spec);
+  const top = plan.scripts.find((s) => s.name === name)!;
+  const args = ["scripts", "approve", spec, "--rebuild", "--yes"];
+  await expect(runCli(...args)).rejects.toThrow("--binding");
+  await expect(runCli(...args, "--binding", "0".repeat(64))).rejects.toThrow(
+    "binding changed",
+  );
+  expect(
+    (await manager.inspectScripts(spec)).scripts.every((s) => !s.approved),
+  ).toBe(true);
+  const approved = await runCli(...args, "--binding", top.binding, "--json");
+  expect(JSON.parse(approved.out)).toMatchObject({
+    approved: true,
+    binding: top.binding,
+    rebuild: [top.path],
+  });
+  const built = (await manager.store.read()).installs[plan.install]!;
+  expect(built.npmBuild?.lastRun?.paths).toEqual([top.path]);
+  expect(await exists(join(root, built.dir, top.path, "built.txt"))).toBe(true);
+  expect(
+    await exists(
+      join(
+        root,
+        built.dir,
+        "node_modules/piko-fixture-dep/DEPENDENCY_SHOULD_NOT_EXIST",
+      ),
+    ),
+  ).toBe(false);
+
+  const failing = "npm:" + name + "@1.1.0";
+  await publishScriptCli(name, "1.1.0", {
+    install: 'node -e "process.exit(51)"',
+  });
+  await runCli("install", failing, "--ignore-scripts");
+  const second = await manager.inspectScripts(failing);
+  await expect(
+    runCli(
+      "scripts",
+      "approve",
+      failing,
+      "--rebuild",
+      "--yes",
+      "--binding",
+      second.scripts[0]!.binding,
+    ),
+  ).rejects.toThrow("51");
+  expect((await manager.inspectScripts(failing)).scripts[0]!.approved).toBe(
+    false,
+  );
+  expect(await exists(manager.store.rebuildPath)).toBe(false);
 }, 60000);
